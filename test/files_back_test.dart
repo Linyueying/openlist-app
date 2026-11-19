@@ -1,0 +1,363 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:openlist_app/src/api/alist_client.dart';
+import 'package:openlist_app/src/l10n/app_localizations.dart';
+import 'package:openlist_app/src/pages/files_page.dart';
+import 'package:openlist_app/src/providers/app_providers.dart';
+import 'package:openlist_app/src/providers/file_providers.dart';
+import 'package:openlist_app/src/providers/server_task_providers.dart';
+import 'package:openlist_app/src/theme/openlist_theme.dart';
+import 'package:openlist_app/src/theme/preferences.dart';
+import 'package:openlist_app/src/utils/app_logger.dart';
+import 'package:openlist_app/src/widgets/motion.dart';
+import 'package:prism_ui/prism_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// 目录是页面内的栈，不是路由：系统返回键必须先退一级目录，
+/// 不能直接把 APP 退掉；退的时候要播一段像样的转场。
+
+/// 挂载文件页并进入 `/电影/科幻`，返回 provider 容器。
+Future<ProviderContainer> _pumpFilesPage(
+  WidgetTester tester, {
+  _FakeDirectoryAdapter? adapter,
+}) async {
+  adapter ??= _FakeDirectoryAdapter();
+  final logging = appLogger.enabled;
+  appLogger.enabled = false;
+  addTearDown(() => appLogger.enabled = logging);
+  SharedPreferences.setMockInitialValues({});
+  final store = PreferencesStore(await SharedPreferences.getInstance());
+  tester.view.physicalSize = const Size(1080, 2400);
+  tester.view.devicePixelRatio = 3.0;
+  addTearDown(tester.view.reset);
+
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        alistClientProvider.overrideWithValue(
+          AlistClient(
+            baseUrl: 'https://pan.example.com',
+            dio: Dio()..httpClientAdapter = adapter,
+          ),
+        ),
+        activeAccountProvider.overrideWithValue(null),
+        preferencesStoreProvider.overrideWithValue(store),
+        offlineDownloadToolsProvider.overrideWith(
+          (ref, path) async => const <String>[],
+        ),
+      ],
+      child: PrismApp(
+        title: 'test',
+        theme: OpenListTheme.light(const AppPreferences()),
+        darkTheme: OpenListTheme.dark(const AppPreferences()),
+        localizationsDelegates: const [
+          AppUiLocalizations.delegate,
+          DefaultWidgetsLocalizations.delegate,
+        ],
+        supportedLocales: const [Locale('zh', 'CN')],
+        locale: const Locale('zh', 'CN'),
+        home: const FilesPage(),
+      ),
+    ),
+  );
+  await tester.pump();
+
+  final container = ProviderScope.containerOf(
+    tester.element(find.byType(FilesPage).first),
+  );
+  container.read(navigationStackProvider.notifier).enter('/电影');
+  await tester.pump();
+  await _settle(tester);
+  container.read(navigationStackProvider.notifier).enter('/电影/科幻');
+  await tester.pump();
+  return container;
+}
+
+/// 转场是一条临界阻尼弹簧（约 420ms 落定），ticker 第一帧才开始计时，
+/// 所以要推几帧、每帧 80ms，推到弹簧停稳为止。
+Future<void> _finishTransition(WidgetTester tester) async {
+  await tester.pump();
+  for (var i = 0; i < 9; i++) {
+    await tester.pump(const Duration(milliseconds: 80));
+  }
+  await tester.pump();
+}
+
+/// 目录加载用的是零延迟定时器，收尾时多推几帧让它落地。
+Future<void> _settle(WidgetTester tester) async {
+  for (var i = 0; i < 6; i++) {
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+}
+
+void main() {
+  testWidgets('返回键先退上一级目录，而不是退出 APP', (tester) async {
+    final container = await _pumpFilesPage(tester);
+    expect(container.read(navigationStackProvider), ['/', '/电影', '/电影/科幻']);
+
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await _finishTransition(tester);
+    expect(container.read(navigationStackProvider), ['/', '/电影']);
+
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await _finishTransition(tester);
+    expect(container.read(navigationStackProvider), ['/']);
+
+    await _settle(tester);
+  });
+
+  testWidgets('转场时底页立刻是上一级，滑出去的是幽灵页', (tester) async {
+    final container = await _pumpFilesPage(tester);
+
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+
+    // 退栈在转场开始前就完成了：底下的真实页面已经是上一级，
+    // 不需要等动画结束才换内容，也就不会出现空白闪跳。
+    expect(container.read(navigationStackProvider), ['/', '/电影']);
+    expect(find.text('个人网盘'), findsOneWidget);
+
+    // 滑出去的是「刚离开的那一页」的幽灵副本。
+    expect(
+      find.byWidgetPredicate(
+        (widget) => widget is FilesPage && widget.previewPath == '/电影/科幻',
+      ),
+      findsOneWidget,
+    );
+
+    await _finishTransition(tester);
+    // 动画结束后幽灵消失，只剩真实页面。
+    expect(
+      find.byWidgetPredicate(
+        (widget) => widget is FilesPage && widget.previewPath != null,
+      ),
+      findsNothing,
+    );
+
+    await _settle(tester);
+  });
+
+  testWidgets('转场期间真实页面不重建，随卡片向左让出视差', (tester) async {
+    await _pumpFilesPage(tester);
+    // 树序：底层真实页面在前，幽灵页在后。
+    final liveHeader = find
+        .byType(FloatingHeaderBody, skipOffstage: false)
+        .first;
+    final anchor = tester.element(liveHeader);
+    final restAt = tester.getTopLeft(liveHeader);
+
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    // ticker 第一帧只用来对时（elapsed 为 0），再推一帧才真的走。
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.pump(const Duration(milliseconds: 60));
+
+    expect(
+      identical(tester.element(liveHeader), anchor),
+      isTrue,
+      reason: '转场期间真实页面不能被重新挂载',
+    );
+    expect(
+      tester.getTopLeft(liveHeader).dx,
+      lessThan(restAt.dx - 1),
+      reason: '和卡片路由一样：下层往左让出 30% 屏宽做视差',
+    );
+
+    // 动的是幽灵页：它作为一张卡片离开原位向右滑。
+    final ghost = find.byWidgetPredicate(
+      (widget) => widget is FilesPage && widget.previewPath != null,
+      skipOffstage: false,
+    );
+    expect(tester.getTopLeft(ghost).dx, greaterThan(restAt.dx + 1));
+    // 卡片带圆角裁切：屏幕圆角在测试环境里是 0，但裁切层必须存在。
+    expect(
+      find.ancestor(
+        of: ghost,
+        matching: find.byType(ClipRSuperellipse, skipOffstage: false),
+      ),
+      findsOneWidget,
+      reason: '滑出去的是一张卡片，不是一块整屏矩形',
+    );
+
+    // 幽灵页必须自带不透明底色：否则滑出去时是半透明的，
+    // 底下那页的悬浮头会透上来，看起来就是「控件跟着动」的重影。
+    expect(
+      find.ancestor(
+        of: ghost,
+        matching: find.byWidgetPredicate(
+          (widget) => widget is ColoredBox && widget.color.a == 1.0,
+          skipOffstage: false,
+        ),
+      ),
+      findsWidgets,
+      reason: '卡片需要不透明底色，转场期间不能透出底页',
+    );
+
+    await _finishTransition(tester);
+    // 落定后下层回到原位，不留视差。
+    expect(
+      tester.getTopLeft(liveHeader).dx,
+      moreOrLessEquals(restAt.dx, epsilon: 0.5),
+    );
+    await _settle(tester);
+  });
+
+  testWidgets('转场期间底页列表一直在，不会先闪空状态', (tester) async {
+    final adapter = _FakeDirectoryAdapter();
+    await _pumpFilesPage(tester, adapter: adapter);
+    await _settle(tester);
+
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+
+    // 整个转场过程中，四个文件夹都在底页上，不需要等动画结束。
+    expect(find.text('个人网盘'), findsOneWidget);
+    expect(find.text('中国移动'), findsOneWidget);
+
+    await _finishTransition(tester);
+    expect(find.text('个人网盘'), findsOneWidget);
+
+    await _settle(tester);
+  });
+
+  testWidgets('幽灵页直接渲染最终帧，不挂入场动效（TickerMode 关闭时不会停在透明）', (tester) async {
+    // 幽灵页挂在两层 TickerMode(enabled:false) 下，若还包着 StaggeredFadeIn，
+    // 它的控制器不会推进、首屏行永远停在 opacity 0，滑出的卡片就是空白的。
+    final adapter = _FakeDirectoryAdapter(
+      folders: const {
+        '/电影': ['个人网盘', '中国移动', '阿里云盘', '夸克网盘'],
+        '/电影/科幻': ['星际穿越', '盗梦空间'],
+      },
+    );
+    await _pumpFilesPage(tester, adapter: adapter);
+    await _settle(tester);
+
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+
+    final ghost = find.byWidgetPredicate(
+      (widget) => widget is FilesPage && widget.previewPath == '/电影/科幻',
+      skipOffstage: false,
+    );
+    expect(ghost, findsOneWidget);
+
+    expect(
+      find.descendant(
+        of: ghost,
+        matching: find.byType(StaggeredFadeIn, skipOffstage: false),
+        skipOffstage: false,
+      ),
+      findsNothing,
+      reason: '幽灵页不能挂入场动效，否则 TickerMode 关闭时控制器不动、行停在透明',
+    );
+    // 不只是「没有动画」，内容本身必须在幽灵页里渲染出来。
+    expect(
+      find.descendant(
+        of: ghost,
+        matching: find.text('星际穿越'),
+        skipOffstage: false,
+      ),
+      findsOneWidget,
+    );
+
+    await _finishTransition(tester);
+    await _settle(tester);
+  });
+
+  group('shouldRevealRow：入场只在窗口内一次，滚动重挂载不再重播', () {
+    test('窗口关闭（revealStart = -1）时任何 index 都不动画', () {
+      for (final i in [0, 1, 12, 23, 24, 100]) {
+        expect(shouldRevealRow(i, -1, 24), isFalse, reason: 'index=$i');
+      }
+    });
+
+    test('窗口内只动画这一批的前 limit 项，批次外 / 超 limit 都不动', () {
+      expect(shouldRevealRow(0, 0, 24), isTrue);
+      expect(shouldRevealRow(23, 0, 24), isTrue);
+      expect(shouldRevealRow(24, 0, 24), isFalse, reason: '超出这一批');
+      expect(shouldRevealRow(5, 10, 24), isFalse, reason: '在批次起点之前');
+      expect(shouldRevealRow(10, 10, 24), isTrue);
+      expect(shouldRevealRow(34, 10, 24), isFalse, reason: '超出 10+24');
+    });
+
+    test('废弃「index < 24 永久挂动画」：index=5 但无窗口时不动画', () {
+      // 老逻辑 index<24 恒 true，Sliver 把滚出屏幕的行重新挂载时每滑一下就重播；
+      // 新逻辑没有入场窗口（revealStart<0）时一律不挂，滚动不再重播。
+      expect(shouldRevealRow(5, -1, 24), isFalse);
+    });
+  });
+}
+
+/// 假的目录服务：按路径返回固定内容，并记录请求次数。
+class _FakeDirectoryAdapter implements HttpClientAdapter {
+  _FakeDirectoryAdapter({
+    this.folders = const {
+      '/电影': ['个人网盘', '中国移动', '阿里云盘', '夸克网盘'],
+    },
+  });
+
+  final Map<String, List<String>> folders;
+
+  /// `/api/fs/list` 被调用了几次——用来确认转场没有重新拉数据。
+  var listCalls = 0;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    if (options.path == '/api/fs/list') {
+      listCalls++;
+      final data = options.data;
+      final path = data is Map ? '${data['path'] ?? '/'}' : '/';
+      final names = folders[path] ?? const <String>[];
+      return ResponseBody.fromString(
+        jsonEncode({
+          'code': 200,
+          'message': 'success',
+          'data': {
+            'content': [
+              for (final name in names)
+                {
+                  'name': name,
+                  'is_dir': true,
+                  'type': 1,
+                  'size': 0,
+                  'modified': '2026-01-01T00:00:00Z',
+                  'thumb': '',
+                },
+            ],
+            'total': names.length,
+            'write': true,
+            'provider': 'local',
+          },
+        }),
+        200,
+        headers: {
+          Headers.contentTypeHeader: [Headers.jsonContentType],
+        },
+      );
+    }
+    return ResponseBody.fromString(
+      jsonEncode({'code': 404, 'message': 'not found', 'data': null}),
+      404,
+      headers: {
+        Headers.contentTypeHeader: [Headers.jsonContentType],
+      },
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
+}

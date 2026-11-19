@@ -1,0 +1,50 @@
+plugins {
+    id "com.android.application"
+    id "kotlin-android"
+    id "dev.flutter.flutter-gradle-plugin"
+}
+
+android {
+    namespace = "app.openlist.client"
+    compileSdk = flutter.compileSdkVersion
+    // 显式固定，避免插件各自要求不同版本触发重复下载
+    ndkVersion = "28.2.13676358"
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    defaultConfig {
+        applicationId = "app.openlist.client"
+        minSdk = 24
+        targetSdk = flutter.targetSdkVersion
+        versionCode = flutter.versionCode
+        versionName = flutter.versionName
+    }
+
+    buildTypes {
+        release {
+            // 生产构建请换成自己的签名配置
+            signingConfig = signingConfigs.debug
+            // 本机内存有限，默认关闭 R8 混淆以保证构建成功。
+            // 需要体积优化时把两项改为 true，并确保有 >=4G 堆内存。
+            minifyEnabled = false
+            shrinkResources = false
+        }
+    }
+
+    // 打包阶段不需要 lint 与注解提取，关掉可省一次 lint jar 下载与解压
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
+}
+
+flutter {
+    source = "../.."
+}

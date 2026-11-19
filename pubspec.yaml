@@ -1,0 +1,66 @@
+name: openlist_app
+description: "OpenList 网盘安卓客户端 — 基于 prism_ui 的液态玻璃设计系统。"
+publish_to: 'none'
+version: 1.1.0+38
+
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+  flutter: '>=3.47.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  intl: any
+
+  # 设计系统：FlClash 使用的同一套动画与组件引擎
+  # prism_ui 上游 main 领先于 Flutter 3.47.9 的 dart:ui 签名，
+  # 这里用第三方的本地副本并打了单行兼容补丁（见 third_party/prism_ui/README-PATCH.md）
+  prism_ui:
+    path: third_party/prism_ui
+
+  # 状态管理：与 FlClash 相同（Riverpod 3，无代码生成写法）
+  flutter_riverpod: ^3.4.3
+
+  # 网络
+  dio: ^5.11.1
+  crypto: ^3.0.7
+
+  # 存储
+  shared_preferences: ^2.5.6
+  path_provider: ^2.1.6
+  path: ^1.9.1
+
+  # 系统能力
+  file_picker: ^13.3.2
+  permission_handler: ^12.0.0
+  url_launcher: ^6.3.3
+  package_info_plus: ^10.2.2
+  device_info_plus: ^13.3.0
+
+  # 整目录打包下载：本地流式写 ZIP，不占额外内存
+  archive: ^3.6.1
+
+  # 媒体
+  cached_network_image: ^4.0.6
+  # 缩略图磁盘缓存：直接配置它（cached_network_image 的底层），把默认只留 200 个
+  # 对象的磁盘缓存放大，否则 2000 张图的目录滚一遍就把前面的挤掉、回看又全量重下。
+  flutter_cache_manager: ^3.5.0
+  video_player: ^2.14.1
+
+  # 播放内核：fvp = video_player 的 FFmpeg(libmdk) 实现，替换 Android 默认的
+  # ExoPlayer。用来吃 MKV/AVI/FLV 容器、RMVB/WMV/APE/FLAC 这些系统解码器
+  # 根本不放的音频 —— 只换内核，播放器页与 video_player API 不动。
+  # 必须放在直接依赖里（Flutter 3.27+ 的插件注册要求）。
+  fvp: ^0.40.0
+  app_links: ^7.2.2
+  pdfx: ^2.11.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: false

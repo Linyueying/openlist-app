@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FileProvider 可共享的目录。
+
+  两类文件都要能打开：
+  1. 「用其它应用打开」的预览文件 —— 落在 getTemporaryDirectory()（cacheDir）；
+  2. 传输队列下载完的文件 —— 落在公共 Download/OpenList、应用外部目录
+     或应用私有文档目录，三条路径都要登记，否则 getUriForFile 会抛
+     IllegalArgumentException。
+-->
+<paths>
+    <cache-path name="cache" path="." />
+    <external-cache-path name="external_cache" path="." />
+    <files-path name="files" path="." />
+    <external-files-path name="external_files" path="." />
+    <external-path name="external" path="." />
+</paths>
