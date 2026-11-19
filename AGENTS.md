@@ -74,3 +74,12 @@ scripts/release_apk.sh --no-bump  # 不升版本，用当前版本重打
 - 注释写「为什么」，不写「做了什么」；中文，一句话说清取舍。
 - 动效克制：能一次位移解决的，不要叠视差 / 缩放 / 遮罩 / 投影。
   尊重系统「减弱动态效果」（`context.motionDuration` / `context.disableAnimations`）。
+
+## 签名（2026-11-19 起）
+
+正式 keystore（openlist 专属，4096 位 RSA，有效期 30 年）通过 GitHub Secrets 提供：
+`OPENLIST_KEYSTORE_B64` / `OPENLIST_KEYSTORE_PASS` / `OPENLIST_KEYSTORE_ALIAS`。
+CI 构建 release 时自动签名；本地构建需自备 android/key.properties（已在 .gitignore）。
+
+⚠️ 2026-11-19 之前发出的包是 debug 签名，换正式签名后老用户必须卸载重装一次。
+此后签名固定为该 keystore（指纹 24:91:87:C9…31:CC），别再换。

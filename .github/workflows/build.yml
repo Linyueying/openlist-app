@@ -34,6 +34,22 @@ jobs:
           channel: stable
           cache: true
 
+      - name: 写入正式签名配置
+        env:
+          KS_B64: ${{ secrets.OPENLIST_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.OPENLIST_KEYSTORE_PASS }}
+          KS_ALIAS: ${{ secrets.OPENLIST_KEYSTORE_ALIAS }}
+        run: |
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/openlist.keystore"
+          {
+            echo "storeFile=$RUNNER_TEMP/openlist.keystore"
+            echo "storePassword=$KS_PASS"
+            echo "keyAlias=$KS_ALIAS"
+            echo "keyPassword=$KS_PASS"
+          } > android/key.properties
+          # 备份工作流自己也会传（私有 env 通道）；导出给 release_apk.sh 构建时读取
+          echo "OPENLIST_KS_PROPS=android/key.properties" >> "$GITHUB_ENV"
+
       - name: 升版本号（patch +1）并构建
         id: build
         env:
