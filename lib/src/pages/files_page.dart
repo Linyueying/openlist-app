@@ -1562,8 +1562,12 @@ class _FilesPageState extends ConsumerState<FilesPage>
             _FolderBackDragRecognizer.new,
             (recognizer) {
               recognizer
-                ..canStart = () => _canStartBackDrag
-                ..onStart = (_) => _beginBackDrag()
+                ..canStart = () {
+                  return _canStartBackDrag;
+                }
+                ..onStart = (_) {
+                  _beginBackDrag();
+                }
                 ..onUpdate = (details) {
                   final width = context.size?.width ?? 0;
                   if (width > 0) {
@@ -3394,7 +3398,7 @@ class _FolderBackDragRecognizer extends HorizontalDragGestureRecognizer {
   bool Function()? canStart;
 
   @override
-  bool isPointerAllowed(PointerDownEvent event) =>
+  bool isPointerAllowed(PointerEvent event) =>
       event.localPosition.dx <= 24 &&
       (canStart?.call() ?? false) &&
       super.isPointerAllowed(event);

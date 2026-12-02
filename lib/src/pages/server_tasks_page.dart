@@ -74,7 +74,7 @@ class _ServerTasksPageState extends ConsumerState<ServerTasksPage>
     if (state == AppLifecycleState.resumed) {
       final notifier = _notifier ?? ref.read(serverTaskProvider.notifier);
       _notifier = notifier;
-      notifier.startPolling();
+      notifier?.startPolling();
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       _notifier?.stopPolling();
