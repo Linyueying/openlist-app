@@ -50,14 +50,15 @@ jobs:
           # 备份工作流自己也会传（私有 env 通道）；导出给 release_apk.sh 构建时读取
           echo "OPENLIST_KS_PROPS=android/key.properties" >> "$GITHUB_ENV"
 
-      - name: 升版本号（patch +1）并构建
+      - name: 构建 APK（push 升版本，tag 不升）
         id: build
         env:
           NO_BUMP: ${{ github.event.inputs.no_bump }}
         run: |
           set -euo pipefail
           # 事件里 boolean input 可能是字符串 "true"/"false"
-          if [[ "${NO_BUMP,,}" == "true" ]]; then
+          # 打 tag 发版时不升版本：包版本 = tag 版本，不再差一个 patch
+          if [[ "${NO_BUMP,,}" == "true" || "${GITHUB_REF:-}" == refs/tags/* ]]; then
             scripts/release_apk.sh --no-bump
           else
             scripts/release_apk.sh
