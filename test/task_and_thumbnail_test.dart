@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openlist_app/src/api/alist_client.dart';
+import 'package:openlist_app/src/pages/server_task_content.dart';
 
 /// P0 补齐的能力：缩略图鉴权、服务端任务模型、加密目录 403 归一。
 void main() {
@@ -130,9 +131,77 @@ void main() {
       final task = AlistTask.fromJson({});
       expect(task.id, '');
       expect(task.progress, 0);
-      // state 缺省就是 0 = pending
-      expect(task.state, TaskState.pending);
-      expect(task.isRunning, isTrue);
+      expect(task.stateCode, isNull);
+      expect(task.state, TaskState.unknown);
+      expect(task.isRunning, isFalse);
+    });
+  });
+
+  group('OpenList 任务内容', () {
+    ServerTaskContent content(String kind, String name) =>
+        ServerTaskContent.fromTask(AlistTask.fromJson({'name': name}, kind: kind));
+
+    test('复制与合并任务保留对象名和服务端路径', () {
+      final task = content('copy', 'merge [/源盘](/照片/a (1).jpg) to [/目标盘](/归档)');
+      expect(task.operation, '合并复制');
+      expect(task.subject, 'a (1).jpg');
+      expect(task.source, '/源盘 · /照片/a (1).jpg');
+      expect(task.destination, '/目标盘 · /归档');
+    });
+
+    test('上传和离线下载使用服务端提供的对象与目标', () {
+      final upload = content('upload', 'upload report.pdf to [/云盘](/文档)');
+      expect(upload.subject, 'report.pdf');
+      expect(upload.destination, '/云盘 · /文档');
+
+      final download = content(
+        'offline_download',
+        'download https://user:pass@example.com/a.iso?signature=secret to (/下载)',
+      );
+      expect(download.subject, 'a.iso');
+      expect(download.source, 'https://example.com/a.iso');
+      expect(download.destination, '/下载');
+    });
+
+    test('解压任务呈现归档内路径且不展示解压密码', () {
+      final task = content(
+        'decompress',
+        'decompress [/云盘](/书籍.zip)[/原稿] to [/归档](/书籍) with password <secret)>',
+      );
+      expect(task.subject, '书籍.zip');
+      expect(task.entry, '/原稿');
+      expect(task.destination, '/归档 · /书籍');
+    });
+
+    test('种子保存失败归入失败状态且不允许重试', () {
+      final task = AlistTask.fromJson({'state': 7}, kind: 'seed_save');
+      expect(task.isFailed, isTrue);
+      expect(task.canRetry, isFalse);
+      expect(task.hasProgress, isFalse);
+      expect(task.creatorRole, -1);
+    });
+
+    test('保留未知状态码、角色码、原始进度与明确的零字节', () {
+      final task = AlistTask.fromJson({
+        'state': 99,
+        'creator_role': 8,
+        'progress': 12.345,
+        'total_bytes': 0,
+      });
+      expect(task.state, TaskState.unknown);
+      expect(task.stateCode, 99);
+      expect(task.hasCreatorRole, isTrue);
+      expect(task.creatorRole, 8);
+      expect(task.reportedProgress, 12.345);
+      expect(task.hasTotalBytes, isTrue);
+      expect(task.totalBytes, 0);
+    });
+
+    test('未识别的名称不会被拆成虚构的来源与目标', () {
+      final task = content('copy', '任意旧版名称');
+      expect(task.subject, '任意旧版名称');
+      expect(task.source, isNull);
+      expect(task.destination, isNull);
     });
   });
 

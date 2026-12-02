@@ -128,12 +128,22 @@ Future<File> prepareForExternalOpen(
   ProgressCallback? onProgress,
 }) async {
   final dir = directory ?? await getTemporaryDirectory();
-  final target = p.join(dir.path, 'open', _safeFileName(name));
-  return client.downloadToFile(
-    path: remotePath,
-    targetPath: target,
-    onReceiveProgress: onProgress,
-  );
+  final root = await Directory(p.join(dir.path, 'open')).create(recursive: true);
+  final entry = await root.createTemp('file-');
+  try {
+    return await client.downloadToFile(
+      path: remotePath,
+      targetPath: p.join(entry.path, _safeFileName(name)),
+      onReceiveProgress: onProgress,
+    );
+  } on Object {
+    try {
+      await entry.delete(recursive: true);
+    } on FileSystemException {
+      // 保留原始下载错误。
+    }
+    rethrow;
+  }
 }
 
 /// 「用其它应用打开」的完整流程：先下载，再交给系统选择器。

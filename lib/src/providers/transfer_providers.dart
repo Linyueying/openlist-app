@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:archive/archive_io.dart';
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -472,7 +473,8 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
       await prefs.setString(
         _queueKey,
         jsonEncode(<String, dynamic>{
-          'version': 1,
+          'version': 2,
+          'legacyArtifacts': <String, String>{..._legacyArtifacts},
           'tasks': [for (final task in state) task.toJson()],
           // .part 路径不在任务字段里，remove 时要用它清残留
           'artifacts': <String, String>{..._artifacts},
@@ -505,6 +507,14 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
           }
         }
       }
+      final legacy = decoded['version'] == 1 ? artifacts : decoded['legacyArtifacts'];
+      if (legacy is Map) {
+        for (final entry in legacy.entries) {
+          if (entry.key is String && entry.value is String) {
+            _legacyArtifacts[entry.key as String] = entry.value as String;
+          }
+        }
+      }
       final list = decoded['tasks'];
       if (list is! List) {
         return;
@@ -521,6 +531,14 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
         var next = task.isActive
             ? task.copyWith(status: TransferStatus.paused)
             : task;
+        final local = next.localPath;
+        if (next.isPaused && _downloadPublished(next) && local != null &&
+            await File(local).exists()) {
+          next = next.copyWith(status: TransferStatus.completed);
+          if (next.offline && ref.mounted) {
+            ref.read(offlineProvider.notifier).markReady(next.path, local);
+          }
+        }
         // 上传源文件常被系统清缓存，直接标失败，别等点了继续才报错
         if (next.isPaused &&
             next.direction == TransferDirection.upload &&
@@ -556,7 +574,7 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
   /// 暂停：先落状态再取消 token，runner 抛出的取消异常不会盖掉 paused。
   void pause(String id) {
     final task = _findById(id);
-    if (task == null || !task.isActive) {
+    if (task == null || !task.isActive || _downloadPublished(task)) {
       return;
     }
     _speedSamples.remove(id);
@@ -570,7 +588,7 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
       ),
     );
     _pendingInFlight.remove(id);
-    _jobs.remove(id)?.cancel();
+    _jobs[id]?.cancel();
     unawaited(_stopForeground());
   }
 
@@ -729,9 +747,18 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
 
   /// 任务 → 落盘目标基名，用于移除任务时把 .part 一起清掉。
   final _artifacts = <String, String>{};
+  final _removedTransfers = <String>{};
+  final _legacyArtifacts = <String, String>{};
+
+  bool _downloadPublished(TransferTask task) =>
+      task.direction == TransferDirection.download && task.localPath != null;
 
   void cancel(String id) {
-    _jobs.remove(id)?.cancel();
+    final task = _findById(id);
+    if (task == null || _downloadPublished(task)) {
+      return;
+    }
+    _jobs[id]?.cancel();
     _pendingInFlight.remove(id);
     _speedSamples.remove(id);
     _patch(
@@ -745,31 +772,50 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
   }
 
   void remove(String id) {
-    _jobs.remove(id)?.cancel();
+    _jobs[id]?.cancel();
     _pendingProgress.remove(id);
     _pendingInFlight.remove(id);
     _speedSamples.remove(id);
-    final target = _artifacts.remove(id);
-    if (target != null) {
-      unawaited(_discardArtifacts(target));
+    if (_jobs.containsKey(id)) {
+      _removedTransfers.add(id);
+    } else {
+      unawaited(_clearArtifacts(id));
     }
     state = state.where((task) => task.id != id).toList();
     _schedulePersist();
   }
 
-  Future<void> _discardArtifacts(String target) async {
-    await _discard(File('$target.part'));
-    await _discard(File('$target.part.meta'));
-    final prefix = p.basename('$target.part');
-    try {
-      await for (final entity in Directory(p.dirname(target)).list()) {
-        if (entity is File && p.basename(entity.path).startsWith('$prefix.')) {
-          await _discard(entity);
-        }
-      }
-    } on Object {
-      // 目录不可列举时只删主半成品
+  Future<void> _clearArtifacts(String id) async {
+    final target = _artifacts[id];
+    if (target == null && !_legacyArtifacts.containsKey(id)) {
+      return;
     }
+    if (target != null) {
+      try {
+        await _stagingDirectory(target, id).delete(recursive: true);
+      } on FileSystemException {
+        // 临时目录可能还没有创建。
+      }
+    }
+    final legacy = _legacyArtifacts.remove(id);
+    if (legacy != null && !_legacyArtifacts.containsValue(legacy)) {
+      await _discard(File('$legacy.part'));
+      await _discard(File('$legacy.part.meta'));
+      final legacyEntry = RegExp(
+        '^${RegExp.escape(p.basename(legacy))}\\.part\\.\\d+\\.part\$',
+      );
+      try {
+        await for (final entity in Directory(p.dirname(legacy)).list()) {
+          if (entity is File && legacyEntry.hasMatch(p.basename(entity.path))) {
+            await _discard(entity);
+          }
+        }
+      } on FileSystemException {
+        // 目录不可读时仍已尝试清理主断点。
+      }
+    }
+    _artifacts.remove(id);
+    _schedulePersist();
   }
 
   /// 重命名已完成下载的本地文件。成功 true；同名已存在/无权限/路径缺失 false。
@@ -835,10 +881,18 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
       name.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_').trim();
 
   void clearFinished() {
-    // 暂停中的任务属于「没传完」，清完成不能把它一起清掉
-    state = state
-        .where((task) => task.isActive || task.isPaused)
+    final finished = state
+        .where((task) => !task.isActive && !task.isPaused)
+        .map((task) => task.id)
         .toList();
+    state = state.where((task) => task.isActive || task.isPaused).toList();
+    for (final id in finished) {
+      if (_jobs.containsKey(id)) {
+        _removedTransfers.add(id);
+      } else {
+        unawaited(_clearArtifacts(id));
+      }
+    }
     _schedulePersist();
   }
 
@@ -871,6 +925,11 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
   /// 真正的起点由 runner 算完再 patch 回来。
   /// 这里若先归零，进度条会「80% → 0% → 80%」跳一下，纯属视觉噪音。
   void retry(String id) {
+    final task = _findById(id);
+    if (task == null || (task.status != TransferStatus.failed &&
+        task.status != TransferStatus.canceled)) {
+      return;
+    }
     _patch(
       id,
       (task) => task.copyWith(status: TransferStatus.queued, clearError: true),
@@ -1121,7 +1180,7 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
   TransferTask? _nextRunnable() {
     // state 是「新的在前」，倒序遍历才是入队顺序
     for (final task in state.reversed) {
-      if (task.status != TransferStatus.queued) {
+      if (task.status != TransferStatus.queued || _jobs.containsKey(task.id)) {
         continue;
       }
       if (task.direction == TransferDirection.download) {
@@ -1171,6 +1230,9 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
   /// 分散在各 catch 里写 `_patch(failed)` 容易漏掉通知，
   /// 所以收成一个方法，所有失败路径都走它。
   void _failTask(TransferTask task, String message, {Object? detail}) {
+    if (!ref.mounted) {
+      return;
+    }
     // 用户已取消 / 已移除时，runner 抛出的错误不该覆盖状态或再发失败通知
     for (final current in state) {
       if (current.id != task.id) {
@@ -1235,9 +1297,9 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
         zeroRatedHost = await _runDownload(client, task, cancelToken);
       }
       // 暂停/取消可能在最后一个 await 之后落下来，别把 finished 盖回去
-      final current = _findById(task.id);
-      if (current == null ||
-          current.isPaused ||
+      final current = ref.mounted ? _findById(task.id) : null;
+      if (!ref.mounted || current == null ||
+          cancelToken.isCancelled || current.isPaused ||
           current.status == TransferStatus.canceled) {
         return;
       }
@@ -1273,7 +1335,7 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
         return;
       }
       final message = AlistClient.describeDioError(error);
-      _failTask(task, message, detail: '${error.requestOptions.uri}');
+      _failTask(task, message);
     } on AlistException catch (error) {
       // 暂停时 token 取消会让 Dio 以 AlistException 形态冒泡，别标失败
       if (cancelToken.isCancelled) {
@@ -1285,8 +1347,15 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
         return;
       }
       _failTask(task, error.message, detail: error.path);
+    } on Object catch (error, stack) {
+      if (!cancelToken.isCancelled) {
+        _failTask(task, '$error', detail: '$stack');
+      }
     } finally {
       _jobs.remove(task.id);
+      if (_removedTransfers.remove(task.id)) {
+        await _clearArtifacts(task.id);
+      }
     }
   }
 
@@ -1589,232 +1658,295 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
       await _runDirectoryDownload(client, task, cancelToken);
       return '';
     }
-    final session = await client.downloadSession(path: task.path);
-    final directory = task.offline
-        ? await _offlineDirectory()
-        : await _downloadDirectory();
-    final target = await _uniqueTarget(directory, task.name);
-    final partial = File('$target.part');
-    final metaFile = File('$target.part.meta');
-    await partial.parent.create(recursive: true);
-    _artifacts[task.id] = target;
-    _schedulePersist();
-    if (session.size > 0) {
-      _patch(task.id, (t) => t.copyWith(total: session.size));
-    }
-
-    // /d/ 与 /p/ 用 ?sign= 鉴权，第三方直链一律不带 Authorization；
-    // 只有 /api/... 才需要裸 token（server/middlewares/auth.go:19）。
-    final auth = session.authorization(client);
-    final dio = client.newTransferDio();
-    // 断点身份用内容指纹而不是 URL：签名直链每取一次都会换签名，
-    // 但 sign_all 默认 true 的 /d/?sign= 是 HMAC(path) 稳定值。
-    // 再带上远端路径：服务端没给 hash 时，仅凭 size 无法区分两个同名大小的文件。
-    final contentId = '${task.path}|${session.contentId}';
-    var offset = 0;
-    var resumeEtag = '';
-    if (await partial.exists() && await metaFile.exists()) {
-      final meta = await _readResumeMeta(metaFile);
-      final length = await partial.length();
-      final usable = meta != null &&
-          meta.contentId == contentId &&
-          (session.size <= 0 ||
-              meta.total <= 0 ||
-              meta.total == session.size) &&
-          length > 0 &&
-          (session.size <= 0 || length <= session.size);
-      if (usable) {
-        offset = length;
-        resumeEtag = meta!.etag;
-      } else {
-        // 对不上就丢弃，避免把两个不同文件拼在一起
-        await _discard(partial);
-        await _discard(metaFile);
+    final session = await client.downloadSession(
+      path: task.path, cancelToken: cancelToken,
+    );
+    _checkDownloadActive(cancelToken);
+    final existing = _artifacts[task.id];
+    final directory = existing != null
+        ? p.dirname(existing)
+        : task.offline
+            ? await _offlineDirectory()
+            : await _downloadDirectory();
+    _checkDownloadActive(cancelToken);
+    final target = await _reserveTarget(task.id, directory, task.name);
+    _checkDownloadActive(cancelToken);
+    final staging = _stagingDirectory(target, task.id);
+    await staging.create(recursive: true);
+    final partial = File(p.join(staging.path, 'file.part'));
+    final meta = File('${partial.path}.meta');
+    await _migrateLegacyPartial(client, task, session, partial, meta);
+    _patch(task.id, (t) => t.copyWith(total: session.expectedSize ?? 0));
+    final result = await _downloadFile(
+      client,
+      client.newTransferDio(),
+      session,
+      task.path,
+      partial,
+      cancelToken,
+      onProgress: (received, total) =>
+          _patchProgress(task.id, done: received, total: total),
+    );
+    final saved = await _publishDownload(task, target, partial, cancelToken);
+    _patch(
+      task.id,
+      (t) => t.copyWith(localPath: saved, done: result.size, total: result.size),
+    );
+    await _clearArtifacts(task.id);
+    appLogger.info('传输', '下载完成 $saved（${formatBytes(result.size)}）');
+    try {
+      if (result.host.isNotEmpty && await FreeData.isZeroRatedHost(result.host)) {
+        return result.host;
       }
+    } on Object {
+      // 运营商判定失败不影响下载。
+    }
+    return '';
+  }
+
+  void _checkDownloadActive(CancelToken token) {
+    if (token.isCancelled) {
+      throw AlistException('已取消');
+    }
+  }
+
+  Future<({int size, String host, bool reusable})> _downloadFile(
+    AlistClient client,
+    Dio dio,
+    DownloadSession session,
+    String remotePath,
+    File partial,
+    CancelToken token, {
+    void Function(int received, int total)? onProgress,
+    bool allowResume = true,
+  }) async {
+    _checkDownloadActive(token);
+    final metaFile = File('${partial.path}.meta');
+    final contentId = jsonEncode([client.baseUrl, remotePath, session.contentId]);
+    // ETag 仅在原资源有效。摘要避免把签名直链写进断点文件。
+    final resource = sha256.convert(utf8.encode(session.url)).toString();
+    final expected = session.expectedSize;
+    final hash = session.verifiableHash;
+    final meta = allowResume ? await _readResumeMeta(metaFile) : null;
+    final length = await partial.exists() ? await partial.length() : null;
+    final sameContent = meta?.contentId == contentId;
+    final storedTotal = sameContent && meta != null && meta.total >= 0
+        ? meta.total
+        : null;
+    if (sameContent &&
+        hash != null &&
+        length != null &&
+        (expected ?? storedTotal ?? length) == length &&
+        await AlistClient.verifyHash(session, partial, cancelToken: token) == null) {
+      onProgress?.call(length, length);
+      return (size: length, host: '', reusable: true);
+    }
+    final etag = sameContent && meta != null && meta.resource.startsWith('$resource:')
+        ? _strongEtag(meta.etag)
+        : '';
+
+    String responseResource(Response<ResponseBody> response) {
+      final resolved = sha256.convert(utf8.encode(response.realUri.toString()));
+      return '$resource:$resolved';
     }
 
-    if (offset > 0) {
-      appLogger.info('传输', '续传 ${task.name}：从 ${formatBytes(offset)} 继续');
-      _patchProgress(task.id, done: offset, total: session.size);
-    }
+    final knownTotal = expected ?? storedTotal;
+    final validateCached = etag.isNotEmpty &&
+        length != null && length == storedTotal && length == knownTotal;
+    var offset = sameContent &&
+            (hash != null || etag.isNotEmpty) &&
+            length != null && length > 0 &&
+            (knownTotal == null || length < knownTotal)
+        ? length
+        : 0;
 
-    // 用 stream 而不是 dio.download：错误响应体绝不能落进 .part，
-    // 否则 4xx 的 JSON 会被当成断点数据 append 进去。
-    Future<Response<dynamic>> fetch(String? authorization, int from) {
-      return dio.get<dynamic>(
+    var auth = session.authorization(client);
+    Future<Response<ResponseBody>> fetch(
+      String? authorization,
+      int from, {
+      bool conditional = false,
+    }) {
+      _checkDownloadActive(token);
+      return dio.get<ResponseBody>(
         session.url,
-        cancelToken: cancelToken,
+        cancelToken: token,
         options: Options(
           responseType: ResponseType.stream,
           headers: {
             if (authorization != null && authorization.isNotEmpty)
               'Authorization': authorization,
+            'Accept-Encoding': 'identity',
+            if (conditional) 'If-None-Match': etag,
             if (from > 0) 'Range': 'bytes=$from-',
-            // 带上 If-Range 让服务端在文件已变时返回 200 全量，
-            // 而不是 206 续传一个已经过期的片段
-            if (from > 0 && resumeEtag.isNotEmpty) 'If-Range': resumeEtag,
+            if (from > 0 && etag.isNotEmpty) 'If-Range': etag,
           },
         ),
       );
     }
 
-    var response = await fetch(auth, offset);
+    var response = await fetch(auth, offset, conditional: validateCached);
     var status = response.statusCode ?? 0;
-
-    // 206 的 Content-Range 起点必须等于 offset，ETag 变了也必须重下。
-    // 服务端不认 Range（返回 200 全量）时 append 会让文件损坏。
-    if (offset > 0 && !_resumeValid(response, offset, resumeEtag)) {
-      appLogger.warn('传输', '断点不可用，从头下载：${task.name}');
-      await _discard(partial);
-      await _discard(metaFile);
-      offset = 0;
-      resumeEtag = '';
-      if (status == 200) {
-        // 服务端忽略 Range 直接给了全量，复用这份响应省掉一次请求
-      } else {
-        await _bodySnippet(response);
-        response = await fetch(auth, 0);
-        status = response.statusCode ?? 0;
-      }
-    }
-
-    // 自愈：服务端抱怨 Authorization 类型不对时，去掉鉴权头重试一次。
     var errorSnippet = '';
     if ((status == 400 || status == 401) && auth != null) {
       errorSnippet = await _bodySnippet(response);
       final lower = errorSnippet.toLowerCase();
-      final authComplaint = errorSnippet.contains('InvalidAuthType') ||
-          lower.contains('unsupported authorization type') ||
-          lower.contains('authorization');
-      if (authComplaint) {
-        appLogger.warn(
-          '传输',
-          '下载鉴权被拒（HTTP $status），去掉 Authorization 重试：${task.name}',
-          detail: errorSnippet.isEmpty ? null : errorSnippet,
-        );
-        await _discard(partial);
-        offset = 0;
-        response = await fetch(null, 0);
+      if (lower.contains('invalidauthtype') || lower.contains('authorization')) {
+        auth = null;
+        response = await fetch(auth, offset, conditional: validateCached);
         status = response.statusCode ?? 0;
+        errorSnippet = '';
       }
     }
 
-    if (status >= 400 || status < 200) {
+    if (validateCached && status == 304 && length != null) {
+      await response.data?.stream.listen(null).cancel();
+      if (meta?.resource == responseResource(response) &&
+          _strongEtag(response.headers.value('etag') ?? '') == etag &&
+          (hash == null ||
+              await AlistClient.verifyHash(session, partial, cancelToken: token) == null)) {
+        onProgress?.call(length, length);
+        return (size: length, host: response.realUri.host, reusable: true);
+      }
+      response = await fetch(auth, 0);
+      status = response.statusCode ?? 0;
+    }
+
+    int? total;
+    if (offset > 0 && status == 206) {
+      if (hash != null || meta?.resource == responseResource(response)) {
+        total = _resumeTotal(response, offset, knownTotal, etag);
+      }
+    }
+    if (offset > 0 && (status == 416 || (status == 206 && total == null))) {
+      await response.data?.stream.listen(null).cancel();
+      offset = 0;
+      response = await fetch(auth, 0);
+      status = response.statusCode ?? 0;
+      errorSnippet = '';
+    }
+    if (status != 200 && (status != 206 || offset == 0 || total == null)) {
       final snippet = errorSnippet.isNotEmpty
           ? errorSnippet
           : await _bodySnippet(response);
-      // 错误体完全没有写盘，.part 仍是干净的断点
       throw AlistException(
         '下载失败（HTTP $status）${snippet.isEmpty ? '' : '：$snippet'}',
         statusCode: status,
       );
     }
-
-    // 一拿到响应头就把续传元信息落盘：中途被杀进程时，下次仍能凭它接上。
-    final etag = (response.headers.value('etag') ?? '').trim();
-    final declared = int.tryParse(
-          (response.headers.value('content-length') ?? '').trim(),
-        ) ??
-        0;
-    final rangeTotal = _contentRangeTotal(response);
-    final total = session.size > 0
-        ? session.size
-        : (rangeTotal > 0
-            ? rangeTotal
-            : (declared > 0 ? declared + offset : 0));
-    await _writeResumeMeta(
-      metaFile,
-      contentId: contentId,
-      etag: etag,
-      total: total,
-    );
-    _patchProgress(task.id, done: offset, total: total);
-
-    await _streamToFile(
+    if (status == 200) {
+      offset = 0;
+      try {
+        total = AlistClient.fullDownloadSize(response, session);
+      } on AlistException {
+        await response.data?.stream.listen(null).cancel();
+        rethrow;
+      }
+    }
+    final encoding = response.headers.value('content-encoding')?.toLowerCase();
+    final responseEtag = encoding == null || encoding == 'identity'
+        ? _strongEtag(response.headers.value('etag') ?? '')
+        : '';
+    try {
+      _checkDownloadActive(token);
+      if (offset == 0) {
+        // 先清掉旧内容，避免中途退出时旧文件配上新元数据。
+        if (await metaFile.exists()) {
+          await metaFile.delete();
+        }
+        await partial.writeAsBytes(const <int>[]);
+      }
+      await _writeResumeMeta(
+        metaFile,
+        contentId: contentId,
+        etag: responseEtag,
+        resource: responseResource(response),
+        total: total ?? -1,
+      );
+    } on Object {
+      await response.data?.stream.listen(null).cancel();
+      rethrow;
+    }
+    onProgress?.call(offset, total ?? 0);
+    final received = await _streamToFile(
       response,
       partial,
       append: offset > 0,
+      token: token,
+      maxBytes: total == null ? null : total - offset,
       bytesPerSecond: _downloadBytesPerSecond(),
-      onProgress: (received) => _patchProgress(
-        task.id,
-        done: offset + received,
-        total: total,
-      ),
+      onProgress: (received) => onProgress?.call(offset + received, total ?? 0),
     );
-    _flushProgress();
-
     final realSize = await partial.length();
-    if (realSize == 0) {
-      await _discard(partial);
-      await _discard(metaFile);
-      throw AlistException('下载到的文件为空，可能是直链已过期');
+    if (realSize != offset + received ||
+        (total != null && realSize != total) ||
+        (realSize == 0 && total == null && hash == null)) {
+      throw AlistException('下载到的文件不完整（本地 $realSize 字节）');
     }
-    // /api/fs/get 回传的 size 是权威值，不再只看 206 的 content-length
-    if (session.size > 0 && realSize != session.size) {
-      await _discard(partial);
-      await _discard(metaFile);
-      throw AlistException(
-        '下载到的文件不完整：本地 $realSize 字节，服务端 ${session.size} 字节',
-      );
-    }
-    final mismatch = await AlistClient.verifyHash(session, partial);
+    _checkDownloadActive(token);
+    final mismatch = await AlistClient.verifyHash(
+      session, partial, cancelToken: token,
+    );
     if (mismatch != null) {
       await _discard(partial);
       await _discard(metaFile);
+      if (offset > 0) {
+        // 旧断点与本次内容不一致，从头校验一次。
+        return _downloadFile(
+          client, dio, session, remotePath, partial, token,
+          onProgress: onProgress,
+          allowResume: false,
+        );
+      }
       throw AlistException('下载到的文件校验失败：$mismatch');
     }
-
-    await partial.rename(target);
-    await _discard(metaFile);
-    _artifacts.remove(task.id);
-    _patch(task.id, (t) => t.copyWith(localPath: target, done: realSize));
-    appLogger.info('传输', '下载完成 $target（${formatBytes(realSize)}）');
-
-    // 免流提示：dio 已跟随 302，response.realUri 就是最终落点域名。
-    try {
-      final host = response.realUri.host;
-      if (host.isNotEmpty && await FreeData.isZeroRatedHost(host)) {
-        return host;
-      }
-    } on Object {
-      // 判定失败不影响下载结果
-    }
-    return '';
+    return (
+      size: realSize,
+      host: response.realUri.host,
+      reusable: hash != null || (responseEtag.isNotEmpty && total != null),
+    );
   }
 
-  /// 206 的起点、ETag 都要对得上，否则断点不可信。
-  bool _resumeValid(Response<dynamic> response, int offset, String oldEtag) {
-    if ((response.statusCode ?? 0) != 206) {
-      return false;
+  String _strongEtag(String value) {
+    final tag = value.trim();
+    return RegExp(r'^"[^"]*"$').hasMatch(tag) ? tag : '';
+  }
+
+  int? _resumeTotal(
+    Response<ResponseBody> response,
+    int offset,
+    int? expected,
+    String etag,
+  ) {
+    final encoding = response.headers.value('content-encoding')?.toLowerCase();
+    if (encoding != null && encoding != 'identity') {
+      return null;
     }
     final range = response.headers.value('content-range') ?? '';
-    final match = RegExp(r'bytes\s+(\d+)\s*-\s*(\d+)\s*/\s*(\d+)')
-        .firstMatch(range);
-    if (match == null || int.tryParse(match.group(1) ?? '') != offset) {
-      return false;
+    final match = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$').firstMatch(range.trim());
+    final start = int.tryParse(match?.group(1) ?? '');
+    final end = int.tryParse(match?.group(2) ?? '');
+    final total = int.tryParse(match?.group(3) ?? '');
+    if (start != offset || end == null || total == null ||
+        end != total - 1 || end < offset ||
+        (expected != null && total != expected)) {
+      return null;
     }
-    final etag = (response.headers.value('etag') ?? '').trim();
-    if (oldEtag.isNotEmpty && etag.isNotEmpty && etag != oldEtag) {
-      return false;
+    final declared = AlistClient.downloadContentLength(response);
+    if (declared != null && declared != total - offset) {
+      return null;
     }
-    return true;
+    if (etag.isNotEmpty && _strongEtag(response.headers.value('etag') ?? '') != etag) {
+      return null;
+    }
+    return total;
   }
 
-  int _contentRangeTotal(Response<dynamic> response) {
-    final range = response.headers.value('content-range') ?? '';
-    final match = RegExp(r'bytes\s+\d+\s*-\s*\d+\s*/\s*(\d+)')
-        .firstMatch(range);
-    return int.tryParse(match?.group(1) ?? '') ?? 0;
-  }
-
-  /// 只把 2xx 的响应体写进文件；错误体由 _bodySnippet 单独消费。
-  ///
-  /// [bytesPerSecond] > 0 时按累计字节做平均限速：每收一块就和「按该速率
-  /// 本该花的时间」比，落后就补睡。够简单，也不会因为单块很大而抖一下。
   Future<int> _streamToFile(
-    Response<dynamic> response,
+    Response<ResponseBody> response,
     File target, {
     required bool append,
+    required CancelToken token,
+    required int? maxBytes,
     void Function(int received)? onProgress,
     int bytesPerSecond = 0,
   }) async {
@@ -1822,51 +1954,73 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
     if (body == null) {
       throw AlistException('下载响应为空');
     }
-    // responseType: stream 时 Dio 把 ResponseBody 放进 data
-    final stream = (body as dynamic).stream as Stream<List<int>>;
     final sink = target.openWrite(
       mode: append ? FileMode.append : FileMode.write,
     );
     final clock = Stopwatch()..start();
+    Timer? throttleTimer;
+    Completer<void>? throttleWait;
+    if (bytesPerSecond > 0) {
+      unawaited(token.whenCancel.then<void>((_) {
+        throttleTimer?.cancel();
+        throttleWait?.complete();
+        throttleWait = null;
+      }));
+    }
     var received = 0;
     try {
-      await for (final chunk in stream) {
-        sink.add(chunk);
+      await sink.addStream(body.stream.asyncMap((chunk) async {
+        _checkDownloadActive(token);
+        if (maxBytes != null && chunk.length > maxBytes - received) {
+          throw AlistException('下载到的文件超过预期大小');
+        }
         received += chunk.length;
-        onProgress?.call(received);
         if (bytesPerSecond > 0) {
-          final targetMs = received * 1000 / bytesPerSecond;
-          final ahead = targetMs - clock.elapsedMilliseconds;
+          final ahead = received * 1000 / bytesPerSecond - clock.elapsedMilliseconds;
           if (ahead > 1) {
-            await Future<void>.delayed(Duration(milliseconds: ahead.round()));
+            final wait = Completer<void>();
+            throttleWait = wait;
+            throttleTimer = Timer(Duration(milliseconds: ahead.round()), () {
+              throttleWait = null;
+              wait.complete();
+            });
+            await wait.future;
+            _checkDownloadActive(token);
           }
         }
-      }
+        onProgress?.call(received);
+        return chunk;
+      }));
     } finally {
       await sink.close();
     }
     return received;
   }
 
-  /// 从响应流里截一段错误文本；不落盘，也就不污染断点。
-  Future<String> _bodySnippet(Response<dynamic> response, {int max = 300}) async {
+  Future<String> _bodySnippet(Response<ResponseBody> response) async {
     final body = response.data;
     if (body == null) {
       return '';
     }
     final bytes = <int>[];
+    final reader = StreamIterator(body.stream);
+    final clock = Stopwatch()..start();
     try {
-      final stream = (body as dynamic).stream as Stream<List<int>>;
-      await for (final chunk in stream) {
-        final room = max - bytes.length;
-        if (room > 0) {
-          bytes.addAll(chunk.take(room));
+      while (bytes.length < 300) {
+        final remaining = const Duration(seconds: 3) - clock.elapsed;
+        if (remaining <= Duration.zero ||
+            !await reader.moveNext().timeout(remaining)) {
+          break;
         }
+        bytes.addAll(reader.current.take(300 - bytes.length));
       }
     } on Object {
-      // 连接被重置时已有多少算多少
+      // 连接中断时仍可显示已收到的文本。
+    } finally {
+      await reader.cancel();
     }
-    return String.fromCharCodes(bytes).replaceAll(RegExp(r'\s+'), ' ').trim();
+    return utf8.decode(bytes, allowMalformed: true)
+        .replaceAll(RegExp(r'\s+'), ' ').trim();
   }
 
   /// 读续传元信息。文件损坏时返回 null（当作没有断点）。
@@ -1880,7 +2034,8 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
       return _ResumeMeta(
         contentId: '${map['contentId'] ?? map['url'] ?? ''}',
         etag: '${map['etag'] ?? ''}',
-        total: (map['total'] as num?)?.toInt() ?? 0,
+        resource: '${map['resource'] ?? ''}',
+        total: (map['total'] as num?)?.toInt() ?? -1,
       );
     } on Object {
       return null;
@@ -1892,14 +2047,20 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
     File file, {
     required String contentId,
     required String etag,
+    required String resource,
     required int total,
   }) async {
+    final pending = File('${file.path}.tmp');
     try {
-      await file.writeAsString(
-        jsonEncode({'contentId': contentId, 'etag': etag, 'total': total}),
-      );
-    } on Object {
-      // 元信息写不进去只影响续传能力，不影响下载本身
+      await pending.writeAsString(jsonEncode({
+        'contentId': contentId,
+        'etag': etag,
+        'resource': resource,
+        'total': total,
+      }));
+      await pending.rename(file.path);
+    } on FileSystemException {
+      await _discard(pending);
     }
   }
 
@@ -1908,14 +2069,17 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
     TransferTask task,
     CancelToken cancelToken,
   ) async {
-    final directory = await _downloadDirectory();
-    final target = await _uniqueTarget(directory, '${task.name}.zip');
-    final partial = File('$target.part');
-    await partial.parent.create(recursive: true);
-    _artifacts[task.id] = target;
-    _schedulePersist();
+    final existing = _artifacts[task.id];
+    final directory = existing == null
+        ? await _downloadDirectory()
+        : p.dirname(existing);
+    _checkDownloadActive(cancelToken);
+    final target = await _reserveTarget(task.id, directory, task.name);
+    _checkDownloadActive(cancelToken);
+    final staging = _stagingDirectory(target, task.id);
+    await staging.create(recursive: true);
+    final partial = File(p.join(staging.path, 'archive.part'));
 
-    // 第一遍：递归列出所有文件，拿到总数才能显示「3/120」这样的进度
     final entries = <({String remotePath, String archivePath})>[];
     await _collectFiles(
       client,
@@ -1925,122 +2089,77 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
       cancelToken: cancelToken,
       depth: 0,
     );
+    _checkDownloadActive(cancelToken);
     if (entries.isEmpty) {
       throw AlistException('目录是空的，没有可打包的内容');
     }
     _patch(task.id, (t) => t.copyWith(total: entries.length, done: 0));
 
-    // 服务端 archive.go 只做压缩包内条目提取，没有「任意目录打 zip」接口；
-    // 这里仍由客户端打包，但临时文件按索引复用，失败不必从第 0 个重下。
+    final entryFiles = [
+      for (final entry in entries)
+        '${sha256.convert(utf8.encode(entry.remotePath))}.part',
+    ];
+    final retainedNames = {
+      for (final name in entryFiles) ...[name, '$name.meta'],
+    };
+    await for (final entity in staging.list(followLinks: false)) {
+      _checkDownloadActive(cancelToken);
+      if (entity is File && !retainedNames.contains(p.basename(entity.path))) {
+        await _discard(entity);
+      }
+    }
+
+    // 保留可校验条目，限制重建 ZIP 时额外占用的空间。
+    const cacheLimit = 256 * 1024 * 1024;
+    var cachedBytes = 0;
     final encoder = ZipFileEncoder();
     encoder.create(partial.path);
     final dio = client.newTransferDio();
-    var completed = 0;
+    var packed = false;
     try {
       for (var i = 0; i < entries.length; i++) {
-        if (cancelToken.isCancelled) {
-          throw AlistException('已取消');
-        }
+        _checkDownloadActive(cancelToken);
         final entry = entries[i];
-        final temp = File('${partial.path}.$i.part');
-        final session = await client.downloadSession(path: entry.remotePath);
-        if (!await _tempUsable(temp, session)) {
-          await _downloadToTemp(
-            dio, client, session, temp, cancelToken, entry.archivePath,
-          );
-        }
-        // 目录里多是已压缩媒体，STORE 直写省掉一次没有收益的 deflate
+        final temp = File(p.join(staging.path, entryFiles[i]));
+        final session = await client.downloadSession(
+          path: entry.remotePath, cancelToken: cancelToken,
+        );
+        final result = await _downloadFile(
+          client, dio, session, entry.remotePath, temp, cancelToken,
+        );
+        _checkDownloadActive(cancelToken);
         await encoder.addFile(temp, entry.archivePath, ZipFileEncoder.STORE);
-        await _discard(temp);
-        completed++;
-        _patchProgress(task.id, done: completed, total: entries.length);
+        if (result.reusable && result.size <= cacheLimit - cachedBytes) {
+          cachedBytes += result.size;
+        } else {
+          await _discard(temp);
+          await _discard(File('${temp.path}.meta'));
+        }
+        _patchProgress(task.id, done: i + 1, total: entries.length);
       }
-      // close 是 Future，不 await 会在中央目录写完前就 rename
-      await encoder.close();
-    } on Object {
+      packed = true;
+    } finally {
       try {
         await encoder.close();
       } on Object {
-        // 已经关过就忽略
+        await _discard(partial);
+        if (packed) {
+          rethrow;
+        }
       }
-      // 只删半成品 zip；已下好的临时文件留作下次重试的断点
-      await _discard(partial);
-      rethrow;
+      if (!packed) {
+        await _discard(partial);
+      }
     }
 
-    await partial.rename(target);
-    _artifacts.remove(task.id);
-    _flushProgress();
-    _patch(
-      task.id,
-      (t) => t.copyWith(localPath: target, done: entries.length),
-    );
-    final size = await File(target).length();
+    final size = await partial.length();
+    final saved = await _publishDownload(task, target, partial, cancelToken);
+    _patch(task.id, (t) => t.copyWith(localPath: saved, done: entries.length));
+    await _clearArtifacts(task.id);
     appLogger.info(
       '传输',
-      '目录打包完成 $target（${entries.length} 个文件，${formatBytes(size)}）',
+      '目录打包完成 $saved（${entries.length} 个文件，${formatBytes(size)}）',
     );
-  }
-
-  /// 临时文件只有在长度与内容指纹都对得上时才复用。
-  Future<bool> _tempUsable(File temp, DownloadSession session) async {
-    if (!await temp.exists()) {
-      return false;
-    }
-    // 服务端既没给 size 也没给 hash 时无从判断完整性，宁可重下
-    if (session.size <= 0 && session.hashes.isEmpty) {
-      return false;
-    }
-    if (session.size > 0 && await temp.length() != session.size) {
-      return false;
-    }
-    return await AlistClient.verifyHash(session, temp) == null;
-  }
-
-  Future<void> _downloadToTemp(
-    Dio dio,
-    AlistClient client,
-    DownloadSession session,
-    File temp,
-    CancelToken cancelToken,
-    String label,
-  ) async {
-    final auth = session.authorization(client);
-    final response = await dio.get<dynamic>(
-      session.url,
-      cancelToken: cancelToken,
-      options: Options(
-        responseType: ResponseType.stream,
-        headers: {
-          if (auth != null && auth.isNotEmpty) 'Authorization': auth,
-        },
-      ),
-    );
-    final status = response.statusCode ?? 0;
-    if (status < 200 || status >= 400) {
-      final snippet = await _bodySnippet(response);
-      throw AlistException(
-        '下载 $label 失败（HTTP $status）'
-        '${snippet.isEmpty ? '' : '：$snippet'}',
-        statusCode: status,
-      );
-    }
-    await _streamToFile(
-      response,
-      temp,
-      append: false,
-      bytesPerSecond: _downloadBytesPerSecond(),
-    );
-    final size = await temp.length();
-    if (size == 0 || (session.size > 0 && size != session.size)) {
-      await _discard(temp);
-      throw AlistException('下载 $label 不完整（本地 $size 字节）');
-    }
-    final mismatch = await AlistClient.verifyHash(session, temp);
-    if (mismatch != null) {
-      await _discard(temp);
-      throw AlistException('下载 $label 校验失败：$mismatch');
-    }
   }
 
   /// 递归收集 [remote] 下的所有文件，[prefix] 是它们在压缩包里的相对路径。
@@ -2054,24 +2173,30 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
   }) async {
     // 防御：某些驱动会给出循环引用
     if (depth > 32) {
-      appLogger.warn('传输', '目录层级过深，跳过：$remote');
-      return;
+      throw AlistException('目录层级过深：$remote');
     }
     // per_page=0 会被服务端 PageReq.Validate 规范化成 MaxInt，一次返回全量；
     // 分页能把单个巨型目录的响应体积压住。
     const pageSize = 200;
+    final seen = <String>{};
     for (var page = 1;; page++) {
+      _checkDownloadActive(cancelToken);
       final listing = await client.list(
         path: remote,
         page: page,
         perPage: pageSize,
+        cancelToken: cancelToken,
       );
       for (final file in listing.content) {
-        if (cancelToken.isCancelled) {
-          return;
-        }
+        _checkDownloadActive(cancelToken);
         if (file.name == '.' || file.name == '..') {
           continue;
+        }
+        if (file.name.isEmpty || RegExp(r'[/\\:\x00-\x1f]').hasMatch(file.name)) {
+          throw AlistException('目录包含无法安全打包的条目：${file.name}');
+        }
+        if (!seen.add(file.name)) {
+          throw AlistException('目录列表在下载时发生变化：$remote');
         }
         final archivePath =
             prefix.isEmpty ? file.name : '$prefix/${file.name}';
@@ -2089,14 +2214,16 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
         }
       }
       if (listing.content.length < pageSize) {
+        if ((page - 1) * pageSize + listing.content.length < listing.total) {
+          throw AlistException('目录列表不完整：$remote');
+        }
         return;
       }
       if (listing.total > 0 && page * pageSize >= listing.total) {
         return;
       }
       if (page >= 1000) {
-        appLogger.warn('传输', '目录条目过多，只收集前 1000 页：$remote');
-        return;
+        throw AlistException('目录条目超过打包上限：$remote');
       }
     }
   }
@@ -2112,34 +2239,84 @@ class TransferNotifier extends Notifier<List<TransferTask>> {
     }
   }
 
-  /// 同名任务不互相覆盖；已存在的 .part 属于本任务的断点，必须复用。
-  Future<String> _uniqueTarget(String directory, String name) async {
-    final base = _safeName(name);
-    final first = p.join(directory, base);
-    if (await File('$first.part').exists()) {
-      return first;
-    }
-    if (!await File(first).exists()) {
-      return first;
-    }
-    final ext = p.extension(base);
-    final stem = ext.isEmpty ? base : base.substring(0, base.length - ext.length);
-    for (var i = 2; i < 1000; i++) {
-      final candidate = p.join(directory, '$stem ($i)$ext');
-      if (await File('$candidate.part').exists() ||
-          !await File(candidate).exists()) {
-        return candidate;
-      }
-    }
-    return p.join(directory, '${DateTime.now().microsecondsSinceEpoch}-$base');
+  Directory _stagingDirectory(String target, String id) {
+    final key = sha256.convert(utf8.encode(id));
+    return Directory(p.join(p.dirname(target), '.openlist-transfer-$key'));
   }
-  /// 把文件名里的路径分隔符等换成安全字符，避免写到目录外面。
-  String _safeName(String name) {
-    final cleaned = name
-        .replaceAll(RegExp(r'[/\\:*?"<>|]'), '_')
-        .replaceAll(RegExp(r'^\.+'), '')
-        .trim();
-    return cleaned.isEmpty ? 'unnamed' : cleaned;
+
+  Future<String> _reserveTarget(String id, String directory, String name) async {
+    final previous = _artifacts[id];
+    final base = _sanitizeLocalName(name).replaceFirst(RegExp(r'^\.+'), '').trim();
+    final safeName = base.isEmpty ? 'unnamed' : base;
+    final ext = p.extension(safeName);
+    final stem = safeName.substring(0, safeName.length - ext.length);
+    for (var i = previous == null ? 1 : 0;; i++) {
+      final candidate = i == 0
+          ? previous!
+          : p.join(directory, i == 1 ? safeName : '$stem ($i)$ext');
+      if (await FileSystemEntity.type(candidate, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        continue;
+      }
+      if (_artifacts.entries.any((entry) =>
+          entry.key != id && entry.value == candidate)) {
+        continue;
+      }
+      _artifacts[id] = candidate;
+      if (candidate != previous) {
+        await flushQueue();
+      }
+      return candidate;
+    }
+  }
+
+  Future<String> _publishDownload(
+    TransferTask task,
+    String target,
+    File partial,
+    CancelToken cancelToken,
+  ) async {
+    while (true) {
+      _checkDownloadActive(cancelToken);
+      if (FileSystemEntity.typeSync(target, followLinks: false) ==
+          FileSystemEntityType.notFound) {
+        // 保持取消检查与提交连续，避免暂停后仍把半成品发布。
+        partial.renameSync(target);
+        return target;
+      }
+      target = await _reserveTarget(task.id, p.dirname(target), task.name);
+    }
+  }
+
+  Future<void> _migrateLegacyPartial(
+    AlistClient client,
+    TransferTask task,
+    DownloadSession session,
+    File partial,
+    File meta,
+  ) async {
+    final oldTarget = _legacyArtifacts[task.id];
+    if (oldTarget == null ||
+        session.verifiableHash == null ||
+        _legacyArtifacts.entries.any((entry) =>
+            entry.key != task.id && entry.value == oldTarget) ||
+        await partial.exists()) {
+      return;
+    }
+    final oldPartial = File('$oldTarget.part');
+    final oldMeta = await _readResumeMeta(File('$oldTarget.part.meta'));
+    if (oldMeta?.contentId != '${task.path}|${session.contentId}' ||
+        !await oldPartial.exists()) {
+      return;
+    }
+    await oldPartial.rename(partial.path);
+    await _writeResumeMeta(
+      meta,
+      contentId: jsonEncode([client.baseUrl, task.path, session.contentId]),
+      etag: '',
+      resource: '',
+      total: session.expectedSize ?? -1,
+    );
   }
 
   /// 解析本次下载的落点：自定义目录 → 系统默认 Download/OpenList。
@@ -2212,6 +2389,7 @@ class _ResumeMeta {
   const _ResumeMeta({
     required this.contentId,
     required this.etag,
+    required this.resource,
     required this.total,
   });
 
@@ -2221,7 +2399,9 @@ class _ResumeMeta {
   /// 服务端 ETag，配合 If-Range 用。
   final String etag;
 
-  /// 文件总大小；0 表示未知。
+  final String resource;
+
+  /// 文件总大小；-1 表示未知。
   final int total;
 }
 

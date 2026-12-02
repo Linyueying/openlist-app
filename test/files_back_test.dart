@@ -274,6 +274,75 @@ void main() {
     await _settle(tester);
   });
 
+  testWidgets('边缘拖动跟手，取消后保留目录，再拖动可退一级', (tester) async {
+    final container = await _pumpFilesPage(tester);
+    await _settle(tester);
+    final liveHeader = find.byType(FloatingHeaderBody).first;
+    final liveElement = tester.element(liveHeader);
+    final start = tester.getTopLeft(liveHeader);
+
+    final cancelled = await tester.startGesture(const Offset(10, 350));
+    await cancelled.moveBy(const Offset(90, 0));
+    await tester.pump();
+
+    expect(container.read(currentPathProvider), '/电影/科幻');
+    expect(find.text('个人网盘'), findsOneWidget);
+    final movedHeader = find.byElementPredicate(
+      (element) => identical(element, liveElement),
+    );
+    expect(tester.getTopLeft(movedHeader).dx, greaterThan(start.dx));
+
+    await cancelled.cancel();
+    await _finishTransition(tester);
+    expect(container.read(currentPathProvider), '/电影/科幻');
+    expect(find.text('个人网盘'), findsNothing);
+
+    final committed = await tester.startGesture(const Offset(10, 350));
+    await committed.moveBy(const Offset(160, 0));
+    await tester.pump();
+    expect(container.read(currentPathProvider), '/电影/科幻');
+    await committed.up();
+    await _finishTransition(tester);
+    expect(container.read(navigationStackProvider), ['/', '/电影']);
+    expect(find.text('个人网盘'), findsOneWidget);
+    await _settle(tester);
+  });
+
+  for (final view in FileViewMode.values) {
+    testWidgets('${view.name} 长按可混选文件与文件夹', (tester) async {
+      final container = await _pumpFilesPage(
+        tester,
+        adapter: _FakeDirectoryAdapter(
+          folders: const {
+            '/电影/科幻': ['待归档', '星际穿越.mkv'],
+          },
+          fileNames: const {'星际穿越.mkv'},
+        ),
+      );
+      container.read(preferencesProvider.notifier).setViewMode(view);
+      await _settle(tester);
+
+      await tester.longPress(find.text('待归档'));
+      await _settle(tester);
+      expect(find.text('已选 1 项'), findsOneWidget);
+      expect(container.read(currentPathProvider), '/电影/科幻');
+
+      await tester.tap(find.text('星际穿越.mkv'));
+      await _settle(tester);
+      expect(find.text('已选 2 项'), findsOneWidget);
+      expect(container.read(currentPathProvider), '/电影/科幻');
+
+      await tester.longPress(find.text('待归档'));
+      await _settle(tester);
+      expect(find.text('已选 1 项'), findsOneWidget);
+
+      await tester.binding.handlePopRoute();
+      await _settle(tester);
+      expect(find.text('已选 1 项'), findsNothing);
+      expect(container.read(currentPathProvider), '/电影/科幻');
+    });
+  }
+
   group('shouldRevealRow：入场只在窗口内一次，滚动重挂载不再重播', () {
     test('窗口关闭（revealStart = -1）时任何 index 都不动画', () {
       for (final i in [0, 1, 12, 23, 24, 100]) {
@@ -304,9 +373,11 @@ class _FakeDirectoryAdapter implements HttpClientAdapter {
     this.folders = const {
       '/电影': ['个人网盘', '中国移动', '阿里云盘', '夸克网盘'],
     },
+    this.fileNames = const {},
   });
 
   final Map<String, List<String>> folders;
+  final Set<String> fileNames;
 
   /// `/api/fs/list` 被调用了几次——用来确认转场没有重新拉数据。
   var listCalls = 0;
@@ -331,8 +402,8 @@ class _FakeDirectoryAdapter implements HttpClientAdapter {
               for (final name in names)
                 {
                   'name': name,
-                  'is_dir': true,
-                  'type': 1,
+                  'is_dir': !fileNames.contains(name),
+                  'type': fileNames.contains(name) ? 0 : 1,
                   'size': 0,
                   'modified': '2026-01-01T00:00:00Z',
                   'thumb': '',

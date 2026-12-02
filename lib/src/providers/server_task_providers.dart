@@ -6,6 +6,46 @@ import '../api/alist_client.dart';
 import '../utils/app_logger.dart';
 import 'app_providers.dart';
 
+typedef TaskBatchResult = ({
+  int accepted,
+  int rejected,
+  List<String> errors,
+});
+
+typedef _TaskSection = ({String kind, bool finished});
+
+typedef TaskReadStatus = ({
+  bool loading,
+  List<String> errors,
+  Set<String> unsupported,
+});
+
+class ServerTaskReadStatus extends Notifier<TaskReadStatus> {
+  @override
+  TaskReadStatus build() => (
+    loading: false,
+    errors: const [],
+    unsupported: const {},
+  );
+
+  void update({
+    required bool loading,
+    List<String>? errors,
+    Set<String>? unsupported,
+  }) {
+    state = (
+      loading: loading,
+      errors: errors ?? state.errors,
+      unsupported: unsupported ?? state.unsupported,
+    );
+  }
+}
+
+final serverTaskReadStatusProvider =
+    NotifierProvider<ServerTaskReadStatus, TaskReadStatus>(
+      ServerTaskReadStatus.new,
+    );
+
 /// 服务端后台任务中心。
 ///
 /// 与「传输」页签不同：那里的队列跑在 App 进程里，关掉就没了；
@@ -14,11 +54,29 @@ import 'app_providers.dart';
 /// 这里多路并发拉取后按开始时间合并成一条列表。
 class ServerTaskNotifier extends Notifier<List<AlistTask>> {
   Timer? _timer;
-  var _loading = false;
+  AlistClient? _loadingClient;
+  Future<void>? _refreshing;
+  bool _refreshIncludesDone = false;
+  final _sectionRows = <_TaskSection, List<AlistTask>>{};
+  final _sectionErrors = <_TaskSection, AlistException>{};
 
   @override
   List<AlistTask> build() {
     ref.onDispose(_stopPolling);
+    ref.listen(alistClientProvider, (previous, next) {
+      if (identical(previous, next)) {
+        return;
+      }
+      _sectionRows.clear();
+      _sectionErrors.clear();
+      state = const [];
+      ref.read(serverTaskReadStatusProvider.notifier).update(
+        loading: false,
+        errors: const [],
+        unsupported: const {},
+      );
+      unawaited(refresh());
+    });
     // 进入页面就拉一次
     Future.microtask(() => refresh());
     return const [];
@@ -29,59 +87,139 @@ class ServerTaskNotifier extends Notifier<List<AlistTask>> {
 
   /// 有未结束任务时用短间隔，全部结束就退到长间隔，
   /// 这样空闲时不打请求，下载跑起来时进度又是连贯的。
-  bool get _hasActive => state.any((task) => !task.isFinished);
+  bool get _hasActive => state.any((task) => task.isRunning);
 
-  /// 刷新一次；失败只记日志，不打断界面。
-  ///
-  /// [includeDone] 为 false 时只拉「未结束」任务，省掉一半请求；
-  /// 上一轮已知的已结束行先保留，等下一次全量刷新再校正。
-  Future<void> refresh({bool includeDone = true}) async {
-    if (_loading) {
+  Future<void> refresh({bool includeDone = true, bool afterCurrent = false}) async {
+    if (!ref.mounted) {
       return;
     }
     final client = ref.read(alistClientProvider);
     if (client == null) {
       return;
     }
-    _loading = true;
+    final pending = identical(client, _loadingClient) ? _refreshing : null;
+    if (pending != null) {
+      final needsFull = includeDone && !_refreshIncludesDone;
+      await pending;
+      if ((afterCurrent || needsFull) && isCurrentSite(client)) {
+        await refresh(includeDone: includeDone);
+      }
+      return;
+    }
+    _loadingClient = client;
+    _refreshIncludesDone = includeDone;
+    final operation = _loadSections(client, includeDone: includeDone);
+    _refreshing = operation;
     try {
-      final tasks = await client.allTasks(includeDone: includeDone);
-      if (!ref.mounted) {
-        return;
-      }
-      if (includeDone) {
-        state = tasks;
-      } else {
-        // 保留上一轮已结束的行，再并上本次未结束的行，避免完成的任务突然消失
-        final merged = <String, AlistTask>{
-          for (final task in state)
-            if (task.isFinished) _taskKey(task): task,
-        };
-        for (final task in tasks) {
-          merged[_taskKey(task)] = task;
-        }
-        state = merged.values.toList()
-          ..sort((a, b) {
-            final at = a.startTime?.millisecondsSinceEpoch ?? 0;
-            final bt = b.startTime?.millisecondsSinceEpoch ?? 0;
-            return bt.compareTo(at);
-          });
-      }
-    } on AlistException catch (error) {
-      appLogger.error('任务', '拉取任务失败：${error.message}');
+      await operation;
     } finally {
-      _loading = false;
+      if (identical(_refreshing, operation)) {
+        _refreshing = null;
+        _loadingClient = null;
+      }
     }
   }
 
-  static String _taskKey(AlistTask task) => '${task.kind}:${task.id}';
+  bool isCurrentSite(AlistClient client) =>
+      ref.mounted && identical(client, ref.read(alistClientProvider));
+
+  Future<void> _loadSections(AlistClient client, {required bool includeDone}) async {
+    final read = ref.read(serverTaskReadStatusProvider.notifier);
+    if (_sectionRows.isEmpty) {
+      read.update(loading: true);
+    }
+    await Future.wait([
+      for (final kind in AlistClient.taskKinds) _loadKind(client, kind, includeDone),
+    ]);
+    if (!isCurrentSite(client)) {
+      return;
+    }
+    final merged = <(String, String), AlistTask>{};
+    for (final finished in [false, true]) {
+      for (final kind in AlistClient.taskKinds) {
+        final rows = _sectionRows[(kind: kind, finished: finished)] ?? const [];
+        for (final task in rows) {
+          final key = (kind, task.id);
+          // 快轮询时旧的 done 记录不能盖掉刚重试、已经回到 undone 的任务。
+          if (!finished ||
+              !merged.containsKey(key) ||
+              (includeDone && !_sectionErrors.containsKey((kind: kind, finished: true)))) {
+            merged[key] = task;
+          }
+        }
+      }
+    }
+    state = merged.values.toList(growable: false);
+    final unsupported = AlistClient.taskKinds.where(_isUnsupported).toSet();
+    final errors = [
+      for (final entry in _sectionErrors.entries)
+        if (!unsupported.contains(entry.key.kind))
+          '${AlistTask.labelForKind(entry.key.kind)}'
+          '${entry.key.finished ? ' · 已结束' : ' · 未结束'}：${entry.value.message}',
+    ];
+    if (_sectionRows.isEmpty && errors.isEmpty && _sectionErrors.isNotEmpty) {
+      errors.add('当前站点未返回可用的任务列表');
+    }
+    read.update(loading: false, errors: errors, unsupported: unsupported);
+  }
+
+  bool _isUnsupported(String kind) => [false, true].every((finished) {
+    final section = (kind: kind, finished: finished);
+    return _sectionErrors[section]?.statusCode == 404 &&
+        !_sectionRows.containsKey(section);
+  });
+
+  Future<void> _loadKind(AlistClient client, String kind, bool includeDone) async {
+    final activeKey = (kind: kind, finished: false);
+    final oldActive = _sectionRows[activeKey];
+    for (final finished in [false, if (includeDone) true]) {
+      if (!isCurrentSite(client)) {
+        return;
+      }
+      final key = (kind: kind, finished: finished);
+      try {
+        final tasks = await client.taskListSection(kind: kind, finished: finished);
+        if (!isCurrentSite(client)) {
+          return;
+        }
+        _sectionRows[key] = tasks;
+        _sectionErrors.remove(key);
+      } on AlistException catch (error) {
+        if (isCurrentSite(client)) {
+          _sectionErrors[key] = error;
+        }
+      }
+    }
+    if (!isCurrentSite(client)) {
+      return;
+    }
+    final doneKey = (kind: kind, finished: true);
+    final active = _sectionRows[activeKey] ?? const <AlistTask>[];
+    if (includeDone && !_sectionErrors.containsKey(doneKey)) {
+      // 同一任务可能在两次请求之间完成。旧的进行中记录不能在下一轮回弹。
+      final finished = {
+        for (final task in _sectionRows[doneKey] ?? const <AlistTask>[]) task.id,
+      };
+      if (_sectionRows.containsKey(activeKey)) {
+        _sectionRows[activeKey] = active
+            .where((task) => !finished.contains(task.id))
+            .toList(growable: false);
+      }
+    } else if (oldActive != null) {
+      final rows = {
+        for (final task in oldActive) task.id: task,
+        for (final task in active) task.id: task,
+      };
+      _sectionRows[activeKey] = rows.values.toList(growable: false);
+    }
+  }
 
   /// 开始轮询：固定节拍，但没活跃任务时跳过请求。
   void startPolling() {
     _stopPolling();
     unawaited(refresh());
     _timer = Timer.periodic(const Duration(milliseconds: 1500), (_) {
-      if (!_hasActive && state.isNotEmpty) {
+      if (!_hasActive) {
         // 全部结束：降频，每 8 个节拍（12s）才复查一次
         _idleTicks++;
         if (_idleTicks < 8) {
@@ -116,7 +254,7 @@ class ServerTaskNotifier extends Notifier<List<AlistTask>> {
     }
     try {
       await client.cancelTask(task.id, kind: task.kind);
-      await refresh();
+      await refresh(afterCurrent: true);
       return null;
     } on AlistException catch (error) {
       return error.message;
@@ -130,9 +268,14 @@ class ServerTaskNotifier extends Notifier<List<AlistTask>> {
     }
     try {
       await client.deleteTask(task.id, kind: task.kind);
-      state = state
-          .where((item) => !(item.id == task.id && item.kind == task.kind))
-          .toList(growable: false);
+      if (isCurrentSite(client)) {
+        final key = {(task.kind, task.id)};
+        _removeConfirmed(key);
+        await refresh(afterCurrent: true);
+        if (isCurrentSite(client)) {
+          _removeConfirmed(key);
+        }
+      }
       return null;
     } on AlistException catch (error) {
       return error.message;
@@ -146,112 +289,151 @@ class ServerTaskNotifier extends Notifier<List<AlistTask>> {
     }
     try {
       await client.retryTask(task.id, kind: task.kind);
-      await refresh();
+      await refresh(afterCurrent: true);
       return null;
     } on AlistException catch (error) {
       return error.message;
     }
   }
 
-  Future<String?> clearDone() async {
-    final client = ref.read(alistClientProvider);
-    if (client == null) {
-      return '尚未登录';
-    }
-    try {
-      await client.clearAllDoneTasks();
-      await refresh();
-      return null;
-    } on AlistException catch (error) {
-      return error.message;
-    }
+  Future<String?> clearDone({String? kind}) => _clearTasks(
+    (client, target) => client.clearDoneTasks(kind: target),
+    kind: kind,
+  );
+
+  Future<String?> clearSucceeded({String? kind}) => _clearTasks(
+    (client, target) => client.clearSucceededTasks(target),
+    kind: kind,
+  );
+
+  Future<TaskBatchResult> retryFailedOnServer({String? kind}) => _applyByKind(
+    (client, target) => client.retryFailedTasks(target),
+    kind: kind,
+    retryOnly: true,
+  );
+
+  Future<String?> _clearTasks(
+    Future<void> Function(AlistClient, String) action, {
+    String? kind,
+  }) async {
+    final result = await _applyByKind(action, kind: kind);
+    return result.errors.isEmpty ? null : result.errors.join('\n');
   }
 
-  /// 只清理「成功」记录（保留失败/取消）。`clear_succeeded`。
-  Future<String?> clearSucceeded() async {
+  Future<TaskBatchResult> _applyByKind(
+    Future<void> Function(AlistClient, String) action, {
+    String? kind,
+    bool retryOnly = false,
+  }) async {
     final client = ref.read(alistClientProvider);
     if (client == null) {
-      return '尚未登录';
+      return (accepted: 0, rejected: 1, errors: const ['尚未登录']);
     }
-    try {
-      for (final kind in AlistClient.taskKinds) {
-        await client.clearSucceededTasks(kind);
+    final kinds = kind == null ? AlistClient.taskKinds : [kind];
+    final errors = <String>[];
+    var accepted = 0;
+    for (final target in kinds) {
+      if (!isCurrentSite(client)) {
+        errors.add('当前站点已切换');
+        break;
       }
-      await refresh();
-      return null;
-    } on AlistException catch (error) {
-      return error.message;
-    }
-  }
-
-  /// 删除已结束的任务记录（`delete_some`，按分类批量）。
-  Future<String?> deleteFinished() async {
-    final client = ref.read(alistClientProvider);
-    if (client == null) {
-      return '尚未登录';
-    }
-    final groups = <String, List<String>>{};
-    for (final task in state.where((task) => task.isFinished)) {
-      (groups[task.kind] ??= []).add(task.id);
-    }
-    if (groups.isEmpty) {
-      return null;
-    }
-    try {
-      for (final entry in groups.entries) {
-        await client.deleteTasks(entry.key, entry.value);
+      if (retryOnly && !AlistClient.supportsTaskRetry(target)) {
+        continue;
       }
-      await refresh();
-      return null;
-    } on AlistException catch (error) {
-      return error.message;
-    }
-  }
-
-  /// 重试所有可重试的失败任务：按分类走 `retry_some` 批量提交。
-  Future<int> retryAllFailed() async {
-    final client = ref.read(alistClientProvider);
-    if (client == null) {
-      return 0;
-    }
-    final groups = <String, List<String>>{};
-    for (final task in state.where((task) => task.canRetry)) {
-      (groups[task.kind] ??= []).add(task.id);
-    }
-    var done = 0;
-    for (final entry in groups.entries) {
+      if (kind == null && _isUnsupported(target)) {
+        continue;
+      }
       try {
-        await client.retryTasks(entry.key, entry.value);
-        done += entry.value.length;
+        await action(client, target);
+        accepted++;
       } on AlistException catch (error) {
-        appLogger.error('任务', '批量重试 ${entry.key} 失败：${error.message}');
+        errors.add('${AlistTask.labelForKind(target)}：${error.message}');
       }
     }
-    await refresh();
-    return done;
+    if (isCurrentSite(client)) {
+      await refresh(afterCurrent: true);
+    }
+    return (accepted: accepted, rejected: errors.length, errors: errors);
   }
 
-  /// 取消所有未结束任务：按分类走 `cancel_some` 批量提交。
-  Future<int> cancelAll() async {
-    final client = ref.read(alistClientProvider);
-    if (client == null) {
-      return 0;
-    }
-    final groups = <String, List<String>>{};
-    for (final task in state.where((task) => task.isRunning)) {
-      (groups[task.kind] ??= []).add(task.id);
-    }
-    var done = 0;
-    for (final entry in groups.entries) {
-      try {
-        await client.cancelTasks(entry.key, entry.value);
-        done += entry.value.length;
-      } on AlistException catch (error) {
-        appLogger.error('任务', '批量取消 ${entry.key} 失败：${error.message}');
+  Future<TaskBatchResult> deleteFinished({String? kind}) => deleteSelected(
+    state.where((task) => task.isFinished && (kind == null || task.kind == kind)),
+  );
+
+  Future<TaskBatchResult> cancelAll({String? kind}) => cancelSelected(
+    state.where((task) => kind == null || task.kind == kind),
+  );
+
+  Future<TaskBatchResult> cancelSelected(Iterable<AlistTask> tasks) => _applyBatch(
+    tasks.where((task) => task.canCancel),
+    (client, kind, ids) => client.cancelTasks(kind, ids),
+  );
+
+  Future<TaskBatchResult> retrySelected(Iterable<AlistTask> tasks) => _applyBatch(
+    tasks.where((task) => task.canRetry),
+    (client, kind, ids) => client.retryTasks(kind, ids),
+  );
+
+  Future<TaskBatchResult> deleteSelected(Iterable<AlistTask> tasks) => _applyBatch(
+    tasks,
+    (client, kind, ids) => client.deleteTasks(kind, ids),
+    removeAccepted: true,
+  );
+
+  void _removeConfirmed(Set<(String, String)> keys) {
+    bool keep(AlistTask task) => !keys.contains((task.kind, task.id));
+    _sectionRows.updateAll((_, tasks) => tasks.where(keep).toList(growable: false));
+    state = state.where(keep).toList(growable: false);
+  }
+
+  Future<TaskBatchResult> _applyBatch(
+    Iterable<AlistTask> tasks,
+    Future<Map<String, String>> Function(AlistClient, String, List<String>) action, {
+    bool removeAccepted = false,
+  }) async {
+    final groups = <String, Set<String>>{};
+    for (final task in tasks) {
+      if (task.id.isNotEmpty) {
+        (groups[task.kind] ??= {}).add(task.id);
       }
     }
-    await refresh();
-    return done;
+    final total = groups.values.fold<int>(0, (sum, ids) => sum + ids.length);
+    final client = ref.read(alistClientProvider);
+    if (client == null) {
+      return (accepted: 0, rejected: total, errors: const ['尚未登录']);
+    }
+    var accepted = 0;
+    final deleted = <(String, String)>{};
+    final errors = <String>[];
+    for (final entry in groups.entries) {
+      if (!isCurrentSite(client)) {
+        errors.add('当前站点已切换');
+        break;
+      }
+      final label = AlistTask.labelForKind(entry.key);
+      try {
+        final failures = await action(client, entry.key, entry.value.toList());
+        accepted += entry.value.length - failures.length;
+        if (removeAccepted) {
+          deleted.addAll([
+            for (final id in entry.value)
+              if (!failures.containsKey(id)) (entry.key, id),
+          ]);
+        }
+        for (final failure in failures.entries) {
+          errors.add('$label · ${failure.key}：${failure.value}');
+        }
+      } on AlistException catch (error) {
+        errors.add('$label：${error.message}');
+      }
+    }
+    if (isCurrentSite(client)) {
+      await refresh(afterCurrent: true);
+      if (deleted.isNotEmpty && isCurrentSite(client)) {
+        _removeConfirmed(deleted);
+      }
+    }
+    return (accepted: accepted, rejected: total - accepted, errors: errors);
   }
 }
 

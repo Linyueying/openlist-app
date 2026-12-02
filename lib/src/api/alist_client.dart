@@ -50,6 +50,7 @@ class DownloadSession {
     required this.fromRawUrl,
     this.provider = '',
     this.size = 0,
+    this.sizeKnown = false,
     this.hashes = const {},
     this.sign = '',
   });
@@ -62,8 +63,11 @@ class DownloadSession {
   /// `handles.FsGetResp.provider`，例如 `local`、`S3`、`OneDrive`。
   final String provider;
 
-  /// `FsGetResp.size`：落盘后必须核对的字节数，0 表示服务端未给出。
+  /// 服务端缺少大小时，旧调用仍用 0 表示未知。
   final int size;
+  final bool sizeKnown;
+
+  int? get expectedSize => size > 0 || sizeKnown ? size : null;
 
   /// `FsGetResp.hash_info`：key 为 md5 / sha1 / sha256，值为十六进制。
   final Map<String, String> hashes;
@@ -361,33 +365,31 @@ class AlistClient {
   /// 按服务端 hash_info 核对落盘字节；没有指纹时返回 null（不阻断）。
   static Future<String?> verifyHash(
     DownloadSession session,
-    File file,
-  ) async {
+    File file, {
+    CancelToken? cancelToken,
+  }) async {
     final expected = session.verifiableHash;
     if (expected == null) {
       return null;
     }
-    final digest = await _digestOf(file, expected.key);
-    if (digest == null) {
-      return null;
+    final hash = switch (expected.key) {
+      'md5' => md5,
+      'sha1' => sha1,
+      _ => sha256,
+    };
+    var stream = file.openRead();
+    if (cancelToken != null) {
+      stream = stream.map((chunk) {
+        if (cancelToken.isCancelled) {
+          throw AlistException('已取消');
+        }
+        return chunk;
+      });
     }
+    final digest = (await hash.bind(stream).first).toString();
     return digest == expected.value
         ? null
         : '${expected.key} 不一致（本地 $digest，服务端 ${expected.value}）';
-  }
-
-  static Future<String?> _digestOf(File file, String algorithm) async {
-    try {
-      final Hash hash = switch (algorithm) {
-        'md5' => md5,
-        'sha1' => sha1,
-        _ => sha256,
-      };
-      final digest = await hash.bind(file.openRead()).first;
-      return digest.toString();
-    } on Object {
-      return null;
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1035,6 +1037,7 @@ class AlistClient {
     bool refresh = false,
     String? password,
     Duration? receiveTimeout,
+    CancelToken? cancelToken,
   }) async {
     final data = await _request(
       'POST',
@@ -1050,6 +1053,7 @@ class AlistClient {
       // 枚举一次就可能要几十秒。默认 30s 的收包超时会把「正常但慢」的列目录
       // 误判成断线，所以列目录单独给一个更宽的超时。
       receiveTimeout: receiveTimeout,
+      cancelToken: cancelToken,
     );
     final map = (data as Map).cast<String, dynamic>();
     return FsListResult.fromJson(map, parent: path);
@@ -1059,10 +1063,12 @@ class AlistClient {
   Future<Map<String, dynamic>> get({
     required String path,
     String? password,
+    CancelToken? cancelToken,
   }) async {
     final data = await _request(
       'POST',
       '/api/fs/get',
+      cancelToken: cancelToken,
       body: {
         'path': path,
         if (password != null && password.isNotEmpty) 'password': password,
@@ -1527,7 +1533,7 @@ class AlistClient {
   //   /api/task/upload / task/copy / task/move / task/offline_download
   //   /api/task/offline_download_transfer / task/decompress / task/decompress_upload
   //   /api/task/seed_generate / task/seed_save
-  // 每套都有 undone / done / info / cancel / delete / retry / clear_done 等。
+  // seed_save 不注册 retry、retry_some、retry_failed。
   // **没有** `/api/task/list` 这种聚合接口 —— 客户端自己多路并发再合并。
 
   /// 任务分类。全部由服务端 `SetupTaskRoute` 注册，逐类拉取后合并。
@@ -1543,52 +1549,42 @@ class AlistClient {
     'seed_save',
   ];
 
-  /// 某个分类下的任务。默认取未完成 + 已完成两段并集。
-  ///
-  /// 先取 `undone` 再取 `done`：完成段通常很长，而界面真正关心的是
-  /// 还在跑的那些，顺序反过来会让「正在下载」被淹没。
-  Future<List<AlistTask>> taskList({
-    String kind = 'offline_download',
-    bool includeDone = true,
+  /// 每个任务管理器分别提供未结束和已结束的记录。
+  Future<List<AlistTask>> taskListSection({
+    required String kind,
+    required bool finished,
   }) async {
-    final paths = [
-      '/api/task/$kind/undone',
-      if (includeDone) '/api/task/$kind/done',
-    ];
-    final collected = <AlistTask>[];
-    for (final path in paths) {
-      try {
-        final data = await _request('GET', path);
-        if (data is! List) {
-          continue;
-        }
-        for (final item in data.whereType<Map>()) {
-          // 每个分类的 TaskInfo 结构一致，额外记录来源分类
-          collected.add(
-            AlistTask.fromJson(item.cast<String, dynamic>(), kind: kind),
-          );
-        }
-      } on AlistException catch (error) {
-        // 某一类任务管理器不存在（例如没接上传任务）时不该拖垮整页
-        logger?.debug('任务', '拉取 $path 失败：${error.message}');
-      }
+    final section = finished ? 'done' : 'undone';
+    final data = await _request('GET', '/api/task/$kind/$section');
+    if (data is! List) {
+      throw AlistException('服务端返回的任务列表无效');
     }
-    return collected;
+    final tasks = <AlistTask>[];
+    for (final item in data) {
+      if (item is! Map || item['id'] is! String || (item['id'] as String).isEmpty) {
+        throw AlistException('服务端返回无效的任务记录');
+      }
+      tasks.add(AlistTask.fromJson(item.cast<String, dynamic>(), kind: kind));
+    }
+    return tasks;
   }
 
-  /// 所有分类一起拉，按开始时间倒序（最新的在最上面）。
-  Future<List<AlistTask>> allTasks({bool includeDone = true}) async {
-    final results = await Future.wait([
-      for (final kind in taskKinds)
-        taskList(kind: kind, includeDone: includeDone),
-    ]);
-    final merged = results.expand((list) => list).toList();
-    merged.sort((a, b) {
-      final at = a.startTime?.millisecondsSinceEpoch ?? 0;
-      final bt = b.startTime?.millisecondsSinceEpoch ?? 0;
-      return bt.compareTo(at);
-    });
-    return merged;
+  /// 详情使用同分类的 TaskInfo，任务 ID 通过 tid 查询参数提交。
+  Future<AlistTask> taskInfo(
+    String id, {
+    required String kind,
+    CancelToken? cancelToken,
+  }) async {
+    final data = await _request(
+      'POST',
+      '/api/task/$kind/info',
+      query: {'tid': id},
+      cancelToken: cancelToken,
+    );
+    if (data is! Map || data['id'] != id) {
+      throw AlistException('服务端返回的任务详情无效');
+    }
+    return AlistTask.fromJson(data.cast<String, dynamic>(), kind: kind);
   }
 
   /// 取消任务：`POST /api/task/{kind}/cancel?tid=`
@@ -1605,7 +1601,23 @@ class AlistClient {
 
   /// 重试失败任务：`POST /api/task/{kind}/retry?tid=`
   Future<void> retryTask(String id, {String kind = 'offline_download'}) async {
+    _requireTaskRetry(kind);
     await _request('POST', '/api/task/$kind/retry', query: {'tid': id});
+  }
+
+  /// 由服务端选出该分类当前全部失败任务。成功响应不包含任务数量。
+  Future<void> retryFailedTasks(String kind) async {
+    _requireTaskRetry(kind);
+    await _request('POST', '/api/task/$kind/retry_failed');
+  }
+
+  static bool supportsTaskRetry(String kind) =>
+      taskKinds.contains(kind) && kind != 'seed_save';
+
+  static void _requireTaskRetry(String kind) {
+    if (!supportsTaskRetry(kind)) {
+      throw AlistException('此任务类型不支持重试');
+    }
   }
 
   /// 清空已结束任务：`POST /api/task/{kind}/clear_done`
@@ -1613,39 +1625,36 @@ class AlistClient {
     await _request('POST', '/api/task/$kind/clear_done');
   }
 
-  /// 批量清空所有分类的已结束任务。
-  Future<void> clearAllDoneTasks() async {
-    for (final kind in taskKinds) {
-      try {
-        await clearDoneTasks(kind: kind);
-      } on AlistException catch (error) {
-        logger?.debug('任务', '清理 $kind 已完成任务失败：${error.message}');
-      }
+  Future<Map<String, String>> cancelTasks(String kind, List<String> tids) =>
+      _batchTaskAction(kind, 'cancel_some', tids);
+
+  Future<Map<String, String>> deleteTasks(String kind, List<String> tids) =>
+      _batchTaskAction(kind, 'delete_some', tids);
+
+  Future<Map<String, String>> retryTasks(String kind, List<String> tids) async {
+    if (tids.isNotEmpty) {
+      _requireTaskRetry(kind);
     }
+    return _batchTaskAction(kind, 'retry_some', tids);
   }
 
-  /// 批量取消：`POST /api/task/{kind}/cancel_some`，body 是 tid 数组。
-  Future<void> cancelTasks(String kind, List<String> tids) async {
+  /// 验证成功的批量请求仍可能包含按任务 ID 返回的错误。
+  Future<Map<String, String>> _batchTaskAction(
+    String kind,
+    String action,
+    List<String> tids,
+  ) async {
     if (tids.isEmpty) {
-      return;
+      return const {};
     }
-    await _request('POST', '/api/task/$kind/cancel_some', body: tids);
-  }
-
-  /// 批量删除记录：`POST /api/task/{kind}/delete_some`，body 是 tid 数组。
-  Future<void> deleteTasks(String kind, List<String> tids) async {
-    if (tids.isEmpty) {
-      return;
+    final data = await _request('POST', '/api/task/$kind/$action', body: tids);
+    if (data is! Map || data.values.any((value) => value is! String)) {
+      throw AlistException('服务端返回的批量任务结果无效');
     }
-    await _request('POST', '/api/task/$kind/delete_some', body: tids);
-  }
-
-  /// 批量重试：`POST /api/task/{kind}/retry_some`，body 是 tid 数组。
-  Future<void> retryTasks(String kind, List<String> tids) async {
-    if (tids.isEmpty) {
-      return;
-    }
-    await _request('POST', '/api/task/$kind/retry_some', body: tids);
+    return {
+      for (final id in tids)
+        if (data[id] case final String error) id: error,
+    };
   }
 
   /// 只清理成功记录：`POST /api/task/{kind}/clear_succeeded`。
@@ -1810,11 +1819,15 @@ class AlistClient {
   Future<DownloadSession> downloadSession({
     required String path,
     String? password,
+    CancelToken? cancelToken,
   }) async {
-    final detail = await get(path: path, password: password);
+    final detail = await get(
+      path: path, password: password, cancelToken: cancelToken,
+    );
     final rawUrl = (detail['raw_url'] as String?)?.trim() ?? '';
     final sign = (detail['sign'] as String?)?.trim() ?? '';
-    final size = (detail['size'] as num?)?.toInt() ?? 0;
+    final rawSize = (detail['size'] as num?)?.toInt();
+    final size = rawSize != null && rawSize >= 0 ? rawSize : null;
     final hashes = hashInfoFromDetail(detail);
     late final String url;
     if (rawUrl.isNotEmpty) {
@@ -1829,7 +1842,8 @@ class AlistClient {
       url: url,
       fromRawUrl: rawUrl.isNotEmpty,
       provider: (detail['provider'] as String?)?.trim() ?? '',
-      size: size,
+      size: size ?? 0,
+      sizeKnown: size != null,
       hashes: hashes,
       sign: sign,
     );
@@ -1885,52 +1899,99 @@ class AlistClient {
     CancelToken? cancelToken,
     ProgressCallback? onReceiveProgress,
   }) async {
-    final session = await downloadSession(path: path, password: password);
+    final session = await downloadSession(
+      path: path, password: password, cancelToken: cancelToken,
+    );
     final auth = session.authorization(this);
     final target = File(targetPath);
     await target.parent.create(recursive: true);
-    final dio = newTransferDio();
-    final response = await dio.download(
-      session.url,
-      targetPath,
-      cancelToken: cancelToken,
-      onReceiveProgress: onReceiveProgress,
-      options: Options(
-        headers: {if (auth != null && auth.isNotEmpty) 'Authorization': auth},
-      ),
-    );
-    final status = response.statusCode ?? 0;
-    if (status >= 400) {
-      await _discardBad(target);
-      throw AlistException(
-        '下载失败（HTTP $status）',
-        statusCode: status,
-        requestUrl: session.url,
+    final staging = await target.parent.createTemp('.openlist-');
+    try {
+      final temp = File('${staging.path}${Platform.pathSeparator}file');
+      final response = await newTransferDio().get<ResponseBody>(
+        session.url,
+        cancelToken: cancelToken,
+        options: Options(
+          responseType: ResponseType.stream,
+          headers: {
+            if (auth != null && auth.isNotEmpty) 'Authorization': auth,
+            'Accept-Encoding': 'identity',
+          },
+        ),
       );
+      await requireFullDownload(response);
+      final int? expected;
+      try {
+        expected = fullDownloadSize(response, session);
+      } on AlistException {
+        await response.data!.stream.listen(null).cancel();
+        rethrow;
+      }
+      var received = 0;
+      final sink = temp.openWrite();
+      try {
+        await sink.addStream(response.data!.stream.map((chunk) {
+          received += chunk.length;
+          if (expected != null && received > expected) {
+            throw AlistException('下载到的文件超过预期大小');
+          }
+          onReceiveProgress?.call(received, expected ?? -1);
+          return chunk;
+        }));
+      } finally {
+        await sink.close();
+      }
+      final length = await temp.length();
+      if ((expected != null && length != expected) ||
+          (length == 0 && expected == null && session.verifiableHash == null)) {
+        throw AlistException('下载到的文件不完整');
+      }
+      final mismatch = await verifyHash(session, temp, cancelToken: cancelToken);
+      if (mismatch != null) {
+        throw AlistException('下载到的文件校验失败：$mismatch');
+      }
+      if (cancelToken?.isCancelled ?? false) {
+        throw AlistException('已取消');
+      }
+      return await temp.rename(targetPath);
+    } finally {
+      try {
+        await staging.delete(recursive: true);
+      } on FileSystemException {
+        // 清理失败不覆盖下载结果。
+      }
     }
-    final length = await target.length();
-    if (length == 0 || (session.size > 0 && length != session.size)) {
-      final detail = session.size > 0
-          ? '本地 $length 字节，服务端 ${session.size} 字节'
-          : '本地文件为空';
-      await _discardBad(target);
-      throw AlistException('下载到的文件不完整：$detail');
-    }
-    final mismatch = await verifyHash(session, target);
-    if (mismatch != null) {
-      await _discardBad(target);
-      throw AlistException('下载到的文件校验失败：$mismatch');
-    }
-    return target;
   }
 
-  static Future<void> _discardBad(File target) async {
-    // 半截文件或坏文件留着只会让外部应用打不开
-    try {
-      await target.delete();
-    } on Object {
-      // 删不掉也不影响错误提示
+  static Future<void> requireFullDownload(Response<ResponseBody> response) async {
+    final status = response.statusCode ?? 0;
+    if (status == 200 && response.data != null) {
+      return;
     }
+    await response.data?.stream.listen(null).cancel();
+    throw AlistException('下载失败（HTTP $status）', statusCode: status);
+  }
+
+  /// 自动解压时 Content-Length 描述的是传输字节数。
+  static int? downloadContentLength(Response<ResponseBody> response) {
+    final encoding = response.headers.value('content-encoding')?.toLowerCase();
+    if (encoding != null && encoding != 'identity') {
+      return null;
+    }
+    final length = int.tryParse(response.headers.value('content-length') ?? '');
+    return length != null && length >= 0 ? length : null;
+  }
+
+  static int? fullDownloadSize(
+    Response<ResponseBody> response,
+    DownloadSession session,
+  ) {
+    final declared = downloadContentLength(response);
+    final expected = session.expectedSize;
+    if (expected != null && declared != null && expected != declared) {
+      throw AlistException('下载响应大小与文件元数据不一致');
+    }
+    return expected ?? declared;
   }
 
   /// 兼容旧调用：只要地址。
@@ -1953,7 +2014,7 @@ class AlistClient {
   /// 读取文件原始字节（PDF 预览等需要完整二进制）。
   ///
   /// 先取 `raw_url`（带签名，最可靠），再按二进制下载；
-  /// [maxBytes] 用于截断超大文件，避免把内存打爆。
+  /// 下载超过 [maxBytes] 时会终止响应流。
   Future<Uint8List> readBytes({
     required String path,
     String? password,
@@ -1961,22 +2022,38 @@ class AlistClient {
   }) async {
     final session = await downloadSession(path: path, password: password);
     final auth = session.authorization(this);
-    final dio = newTransferDio()..options.responseType = ResponseType.bytes;
-    final response = await dio.get<List<int>>(
+    final response = await newTransferDio().get<ResponseBody>(
       session.url,
       options: Options(
+        responseType: ResponseType.stream,
         headers: {if (auth != null && auth.isNotEmpty) 'Authorization': auth},
       ),
     );
-    final status = response.statusCode ?? 0;
-    if (status >= 400) {
-      throw AlistException('读取失败（HTTP $status）', statusCode: status);
+    await requireFullDownload(response);
+    final int? expected;
+    try {
+      expected = fullDownloadSize(response, session);
+      if (expected != null && expected > maxBytes) {
+        throw AlistException('文件太大，应用内预览上限为 ${formatBytes(maxBytes)}');
+      }
+    } on AlistException {
+      await response.data!.stream.listen(null).cancel();
+      rethrow;
     }
-    final data = response.data ?? const <int>[];
-    if (data.length > maxBytes) {
-      throw AlistException('文件太大（${formatBytes(data.length)}），无法在应用内预览');
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in response.data!.stream) {
+      if (chunk.length > maxBytes - builder.length) {
+        throw AlistException('文件太大，应用内预览上限为 ${formatBytes(maxBytes)}');
+      }
+      if (expected != null && chunk.length > expected - builder.length) {
+        throw AlistException('预览文件超过预期大小');
+      }
+      builder.add(chunk);
     }
-    return Uint8List.fromList(data);
+    if (expected != null && builder.length != expected) {
+      throw AlistException('预览文件不完整');
+    }
+    return builder.takeBytes();
   }
 
   Future<String> readText({
@@ -2529,47 +2606,67 @@ class AlistTask {
     required this.id,
     required this.name,
     required this.state,
+    this.stateCode,
     required this.status,
     required this.progress,
+    this.hasProgress = true,
+    this.reportedProgress,
     required this.error,
     required this.startTime,
     required this.endTime,
     required this.creator,
     required this.creatorRole,
+    this.hasCreatorRole = true,
     required this.kind,
     required this.totalBytes,
+    this.hasTotalBytes = true,
   });
 
   factory AlistTask.fromJson(Map<String, dynamic> json, {String kind = ''}) {
+    final stateCode = json['state'] is num ? (json['state'] as num).toInt() : null;
+    final progress = json['progress'] is num
+        ? (json['progress'] as num).toDouble()
+        : null;
+    final role = json['creator_role'] is num ? (json['creator_role'] as num).toInt() : null;
+    final bytes = json['total_bytes'] is num ? (json['total_bytes'] as num).toInt() : null;
     return AlistTask(
       id: '${json['id'] ?? ''}',
       name: '${json['name'] ?? ''}',
-      state: TaskState.fromCode((json['state'] as num?)?.toInt() ?? 0),
+      state: TaskState.fromCode(stateCode ?? -1),
+      stateCode: stateCode,
       status: '${json['status'] ?? ''}',
       // 服务端把 NaN 归一成 100，这里再兜一次 0~100
-      progress: ((json['progress'] as num?)?.toDouble() ?? 0).clamp(0, 100),
+      progress: (progress ?? 0.0).clamp(0.0, 100.0),
+      hasProgress: progress != null,
+      reportedProgress: progress,
       error: '${json['error'] ?? ''}',
       startTime: _parseTaskTime(json['start_time']),
       endTime: _parseTaskTime(json['end_time']),
       creator: '${json['creator'] ?? ''}',
-      creatorRole: (json['creator_role'] as num?)?.toInt() ?? 0,
+      creatorRole: role ?? -1,
+      hasCreatorRole: role != null,
       kind: kind,
-      totalBytes: (json['total_bytes'] as num?)?.toInt() ?? 0,
+      totalBytes: bytes ?? 0,
+      hasTotalBytes: bytes != null,
     );
   }
 
   final String id;
   final String name;
   final TaskState state;
+  final int? stateCode;
 
   /// 服务端给的人类可读进度描述（例如 `1.2MB/3.4MB`），可能为空。
   final String status;
   final double progress;
+  final bool hasProgress;
+  final double? reportedProgress;
   final String error;
   final DateTime? startTime;
   final DateTime? endTime;
   final String creator;
   final int creatorRole;
+  final bool hasCreatorRole;
 
   /// 任务来源分类：`upload` / `copy` / `move` / `offline_download` /
   /// `offline_download_transfer` / `decompress` / `decompress_upload` /
@@ -2578,22 +2675,23 @@ class AlistTask {
   /// 取消、删除、重试都要带回这个分类，因为服务端的路由是按分类分开的。
   final String kind;
   final int totalBytes;
+  final bool hasTotalBytes;
 
-  bool get isRunning =>
-      state == TaskState.pending ||
-      state == TaskState.running ||
-      state == TaskState.waitingRetry ||
-      state == TaskState.beforeRetry;
+  bool get isRunning => !isFinished && state != TaskState.unknown;
 
-  /// 已彻底结束（不会再变）。
   bool get isFinished => state.isTerminal;
-
   bool get isDone => state == TaskState.succeeded;
+  bool get isFailed => state == TaskState.failed;
 
-  /// 还能重试的失败态。
-  bool get canRetry => state == TaskState.failed || state == TaskState.errored;
+  bool get canCancel =>
+      isRunning && state != TaskState.canceling && state != TaskState.failing;
 
-  String get typeLabel => switch (kind) {
+  /// OpenList 给种子保存管理器关闭了 retry 和 retry_some。
+  bool get canRetry => isFailed && AlistClient.supportsTaskRetry(kind);
+
+  String get typeLabel => labelForKind(kind);
+
+  static String labelForKind(String kind) => switch (kind) {
     'upload' => '上传',
     'copy' => '复制',
     'move' => '移动',
@@ -2612,7 +2710,10 @@ class AlistTask {
     if (start == null) {
       return '';
     }
-    final end = endTime ?? DateTime.now();
+    final end = endTime ?? (isRunning ? DateTime.now() : null);
+    if (end == null) {
+      return '';
+    }
     final seconds = end.difference(start).inSeconds;
     if (seconds < 0) {
       return '';
@@ -2630,7 +2731,8 @@ class AlistTask {
     if (value is! String || value.trim().isEmpty) {
       return null;
     }
-    return DateTime.tryParse(value)?.toLocal();
+    final parsed = DateTime.tryParse(value);
+    return parsed == null || parsed.year <= 1 ? null : parsed.toLocal();
   }
 }
 

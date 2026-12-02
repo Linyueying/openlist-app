@@ -354,6 +354,10 @@ class _TransferCard extends ConsumerWidget {
     final colorScheme = context.colorScheme;
     final notifier = ref.read(transferProvider.notifier);
     final isUpload = task.direction == TransferDirection.upload;
+    final hasDownloadedFile = !isUpload &&
+        task.status == TransferStatus.completed &&
+        (task.localPath?.isNotEmpty ?? false);
+    final progress = task.displayProgress;
     final statusLabel = switch (task.status) {
       TransferStatus.queued => AppStrings.queued,
       TransferStatus.running =>
@@ -375,10 +379,10 @@ class _TransferCard extends ConsumerWidget {
         children: [
           Row(
             children: [
-              // 进行中与暂停都显示进度环；其余状态显示方向图标
-              if (task.showsProgress && task.displayProgress != null)
+              // 下载进度在横向进度条显示，左侧图标用来辨识任务。
+              if (isUpload && task.showsProgress && progress != null)
                 ProgressRing(
-                  value: task.displayProgress,
+                  value: progress,
                   size: 36,
                   stroke: 3,
                   color: colorScheme.primary,
@@ -447,39 +451,47 @@ class _TransferCard extends ConsumerWidget {
                     onMobile: true,
                   ),
                 ),
-              const SizedBox(width: 8),
-              _CardAction(
-                task: task,
-                onCancel: () => notifier.cancel(task.id),
-                onPause: () => notifier.pause(task.id),
-                onResume: () => notifier.resume(task.id),
-                onRetry: () => notifier.retry(task.id),
-                onRemove: () => notifier.remove(task.id),
-              ),
+              if (!hasDownloadedFile) ...[
+                const SizedBox(width: 8),
+                _CardAction(
+                  task: task,
+                  onCancel: () => notifier.cancel(task.id),
+                  onPause: () => notifier.pause(task.id),
+                  onResume: () => notifier.resume(task.id),
+                  onRetry: () => notifier.retry(task.id),
+                  onRemove: () => notifier.remove(task.id),
+                ),
+              ],
             ],
           ),
           if (task.showsProgress) ...[
             const SizedBox(height: 12),
             Row(
               children: [
-                Expanded(child: SlimProgressBar(value: task.displayProgress)),
-                const SizedBox(width: 10),
-                // 百分比用静态文本：进度每秒刷新十几次，滚动数字会一直
-                // 上下滑，看起来像坏了；等宽数字保证宽度不跳。
-                SizedBox(
-                  width: 44,
-                  child: Text(
-                    '${task.displayPercent}%',
-                    textAlign: TextAlign.end,
-                    style: AppTextStyle.subheadline
-                        .of(context)
-                        .copyWith(
-                          color: colorScheme.onSurface,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
+                Expanded(
+                  child: SlimProgressBar(
+                    value: !isUpload && task.status != TransferStatus.running
+                        ? progress ?? 0.0
+                        : progress,
                   ),
                 ),
+                if (isUpload || progress != null) ...[
+                  const SizedBox(width: 10),
+                  SizedBox(
+                    width: 44,
+                    child: Text(
+                      '${task.displayPercent}%',
+                      textAlign: TextAlign.end,
+                      style: AppTextStyle.subheadline
+                          .of(context)
+                          .copyWith(
+                            color: colorScheme.onSurface,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                    ),
+                  ),
+                ],
               ],
             ),
             // 速度 / 剩余时间：只在真正在跑且已测出速度时出现，
@@ -494,28 +506,23 @@ class _TransferCard extends ConsumerWidget {
               ),
             ],
           ],
-          // 下载完成：给能直接用的动作，不铺一串英文路径
-          if (task.status == TransferStatus.completed &&
-              task.direction == TransferDirection.download &&
-              task.localPath != null) ...[
+          if (hasDownloadedFile) ...[
             const SizedBox(height: 10),
             Wrap(
-              spacing: 18,
+              spacing: 12,
               runSpacing: 4,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 _InlineAction(
                   glyph: AppGlyphs.externalLink,
-                  label: '用其他应用打开',
+                  label: '打开文件',
+                  primary: true,
                   onTap: () => unawaited(_openLocal(context, task)),
                 ),
                 _InlineAction(
-                  glyph: AppGlyphs.copy,
-                  label: '复制路径',
-                  onTap: () {
-                    Clipboard.setData(ClipboardData(text: task.localPath!));
-                    banner('已复制文件路径');
-                  },
+                  glyph: AppGlyphs.share,
+                  label: '分享文件',
+                  onTap: () => unawaited(_shareFile(context, task)),
                 ),
                 _InlineAction(
                   glyph: AppGlyphs.more,
@@ -534,6 +541,11 @@ class _TransferCard extends ConsumerWidget {
   String _subtitleOf(TransferTask task, String statusLabel) {
     if (task.showsProgress) {
       if (task.total <= 0) {
+        if (task.direction == TransferDirection.download &&
+            !task.isDirectory &&
+            task.displayDone > 0) {
+          return '$statusLabel · 已下载 ${formatBytes(task.displayDone)}';
+        }
         return statusLabel;
       }
       // 目录打包：进度按文件数算，用字节数会误导
@@ -618,7 +630,7 @@ class _TransferCard extends ConsumerWidget {
     return rest == 0 ? '$hours 小时' : '$hours 小时 $rest 分';
   }
 
-  /// 传输完成后对本地文件的一组操作：打开 / 重命名 / 复制路径 / 信息 / 删除。
+  /// 文件管理操作集中在「更多」，卡片保留打开和分享。
   Future<void> _showFileActions(
     BuildContext context,
     WidgetRef ref,
@@ -672,9 +684,9 @@ class _TransferCard extends ConsumerWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 tile(
-                  AppGlyphs.externalLink,
-                  '用其他应用打开',
-                  () => unawaited(_openLocal(context, task)),
+                  AppGlyphs.file,
+                  '文件信息',
+                  () => unawaited(_showFileInfo(context, task)),
                 ),
                 tile(
                   AppGlyphs.edit,
@@ -682,22 +694,9 @@ class _TransferCard extends ConsumerWidget {
                   () => unawaited(_renameFile(context, ref, task)),
                 ),
                 tile(
-                  AppGlyphs.share,
-                  '分享',
-                  () => unawaited(_shareFile(context, task)),
-                ),
-                tile(
-                  AppGlyphs.copy,
-                  '复制路径',
-                  () {
-                    Clipboard.setData(ClipboardData(text: task.localPath!));
-                    banner('已复制文件路径');
-                  },
-                ),
-                tile(
-                  AppGlyphs.file,
-                  '文件信息',
-                  () => unawaited(_showFileInfo(context, task)),
+                  AppGlyphs.close,
+                  '移除下载记录',
+                  () => ref.read(transferProvider.notifier).remove(task.id),
                 ),
                 tile(
                   AppGlyphs.trash,
@@ -803,6 +802,18 @@ class _TransferCard extends ConsumerWidget {
       context: context,
       child: AlertDialog(
         title: '文件信息',
+        actions: [
+          if (task.localPath case final String path)
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: path));
+                if (context.mounted) {
+                  banner('已复制文件路径');
+                }
+              },
+              child: const Text('复制路径'),
+            ),
+        ],
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -810,8 +821,8 @@ class _TransferCard extends ConsumerWidget {
             row('名称', task.name),
             const SizedBox(height: 10),
             row(
-              '大小',
-              task.total > 0 ? formatBytes(task.total) : '未知',
+              task.isDirectory ? '归档内容' : '大小',
+              task.isDirectory ? '${task.total} 个文件' : formatBytes(task.total),
             ),
             const SizedBox(height: 10),
             row('本地位置', task.localPath ?? '—'),
@@ -828,19 +839,27 @@ class _InlineAction extends StatelessWidget {
     required this.glyph,
     required this.label,
     required this.onTap,
+    this.primary = false,
   });
 
   final Glyph glyph;
   final String label;
   final VoidCallback onTap;
+  final bool primary;
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = context.colorScheme;
     return PressRegion(
       onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Container(
+        padding: EdgeInsets.symmetric(horizontal: primary ? 10 : 4, vertical: 8),
+        decoration: primary
+            ? ShapeDecoration(
+                color: colorScheme.primary.withValues(alpha: 0.12),
+                shape: AppShape.full,
+              )
+            : null,
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [

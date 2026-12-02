@@ -8,6 +8,7 @@ import 'package:openlist_app/src/providers/transfer_providers.dart';
 import 'package:openlist_app/src/theme/openlist_theme.dart';
 import 'package:openlist_app/src/theme/preferences.dart';
 import 'package:openlist_app/src/widgets/file_visuals.dart';
+import 'package:openlist_app/src/widgets/motion.dart';
 import 'package:prism_ui/prism_ui.dart';
 
 /// 传输卡片的显示：进度条真的会填、百分比是静态数字、
@@ -59,12 +60,22 @@ void main() {
     expect(size.width, greaterThan(0));
   });
 
-  testWidgets('下载中显示字节进度与百分比', (tester) async {
+  testWidgets('下载中只用进度条显示字节进度与百分比', (tester) async {
     await pump(tester, [_running(1536, 2048)]);
 
     expect(find.text('1.5 KB / 2.0 KB'), findsOneWidget);
     expect(find.text('75%'), findsOneWidget);
     expect(find.byType(SlimProgressBar), findsOneWidget);
+    expect(find.byType(ProgressRing), findsNothing);
+  });
+
+  testWidgets('未知下载大小时不显示虚假的百分比', (tester) async {
+    await pump(tester, [_running(1536, 0)]);
+
+    expect(find.byType(SlimProgressBar), findsOneWidget);
+    expect(find.byType(ProgressRing), findsNothing);
+    expect(find.textContaining('已下载 1.5 KB'), findsOneWidget);
+    expect(find.text('0%'), findsNothing);
   });
 
   testWidgets('运行中的任务给暂停键，点它走 notifier.pause', (tester) async {
@@ -102,7 +113,7 @@ void main() {
     expect(fake.resumed, <String>['t3']);
   });
 
-  testWidgets('完成后不显示英文路径，给打开与复制动作', (tester) async {
+  testWidgets('完成后优先显示打开与分享', (tester) async {
     await pump(tester, [
       const TransferTask(
         id: 't2',
@@ -118,8 +129,11 @@ void main() {
 
     expect(find.text('已完成 · 2.0 KB'), findsOneWidget);
     expect(find.textContaining('/storage/emulated/0'), findsNothing);
-    expect(find.text('用其他应用打开'), findsOneWidget);
-    expect(find.text('复制路径'), findsOneWidget);
+    expect(find.text('打开文件'), findsOneWidget);
+    expect(find.text('分享文件'), findsOneWidget);
+    expect(find.text('更多'), findsOneWidget);
+    expect(find.text('复制路径'), findsNothing);
+    expect(find.byType(SlimProgressBar), findsNothing);
   });
 }
 

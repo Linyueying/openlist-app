@@ -2,7 +2,10 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart' show TickerCanceled;
+import 'package:flutter/services.dart' show PredictiveBackEvent;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prism_ui/prism_ui.dart';
@@ -65,7 +68,7 @@ bool shouldRevealRow(int index, int revealStart, int limit) {
 /// 文件浏览页。
 ///
 /// [previewPath] 非空时进入「预览模式」：只渲染该目录的真实界面，
-/// 不接管返回、不响应点击。返回上一级的转场里，垫在下面那一层就是用它画的——
+/// 不接管返回、不响应点击。返回转场里的父目录预览和出场快照都用它绘制。
 /// 出场的是同一套 widget，所见即所得。
 class FilesPage extends ConsumerStatefulWidget {
   const FilesPage({super.key, this.previewPath, this.previewScrollOffset = 0});
@@ -80,7 +83,7 @@ class FilesPage extends ConsumerStatefulWidget {
 }
 
 class _FilesPageState extends ConsumerState<FilesPage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final _scrollController = ScrollController(
     initialScrollOffset: widget.previewScrollOffset,
   );
@@ -130,12 +133,21 @@ class _FilesPageState extends ConsumerState<FilesPage>
   /// 幽灵页要沿用的滚动位置。
   var _outgoingScrollOffset = 0.0;
 
+  String? _dragSourcePath;
+  String? _dragParentPath;
+  bool _dragHeld = false;
+  bool _dragSelecting = false;
+  double _dragProgress = 0;
+
+  bool get _returning =>
+      _outgoingPath != null || _dragParentPath != null || _dragHeld;
+
   /// 当前 tab 是否在前台，由 HomeShell 的 [TabActiveScope] 提供。
   var _tabActive = true;
 
   /// 多选模式下的选中路径集合。
-  final _selected = <String>{};
-  var _selecting = false;
+  final _selected = <String, FsFile>{};
+  bool get _selecting => _selected.isNotEmpty;
 
   /// 正在播放「移除」动画的路径。
   ///
@@ -161,6 +173,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
 
   /// 上次记录批次时所在目录，切目录时重置批次。
   String? _revealPath;
+  String? _skipEntrancePath;
 
   /// 新目录首次铺好内容时是否还要补一次入场（每个目录只补一次）。
   var _entrancePending = false;
@@ -178,19 +191,29 @@ class _FilesPageState extends ConsumerState<FilesPage>
   ///
   /// 还要求文件页所在的这条路由在最上层：打开了文件详情 / 搜索页时，
   /// 返回应该交给那些页面自己 pop，不能被目录栈截走。
+  bool get _canHandleBack =>
+      _tabActive && (ModalRoute.of(context)?.isCurrent ?? true);
+
   bool get _canGoBackFolder =>
-      _tabActive &&
-      ref.read(navigationStackProvider).length > 1 &&
-      (ModalRoute.of(context)?.isCurrent ?? true);
+      _canHandleBack && ref.read(navigationStackProvider).length > 1;
+
+  bool get _canStartBackDrag =>
+      !_returning && _canHandleBack && (_selecting || _canGoBackFolder);
 
   @override
   void initState() {
     super.initState();
     _scrollController.addListener(_maybeLoadMore);
+    if (!_isPreview) {
+      WidgetsBinding.instance.addObserver(this);
+    }
   }
 
   /// 快滚到底部时按需补拉下一页，把「一次性拉全目录」摊成「首屏一页 + 滚动续页」。
   void _maybeLoadMore() {
+    if (_isPreview || _returning || _scrollController.positions.length != 1) {
+      return;
+    }
     // 入场窗口内一旦用户开始滚动，就提前关闭窗口：晚一步才被懒构建出来的行
     // 不再补播淡入，避免「滚动首构建行迟到淡入」。
     if (_revealStart >= 0 &&
@@ -198,9 +221,6 @@ class _FilesPageState extends ConsumerState<FilesPage>
         _scrollController.offset > 8) {
       _revealStart = -1;
       ++_revealToken;
-    }
-    if (_isPreview || !_scrollController.hasClients) {
-      return;
     }
     // 只有「加载更多」模式才在滚动到底时续页；分页/全部模式由各自途径驱动。
     if (ref.read(preferencesProvider).paginationType !=
@@ -220,7 +240,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
 
   /// 记住某目录当前的滚动偏移（离开该目录前调用）。
   void _rememberScroll(String path) {
-    if (path.isEmpty || !_scrollController.hasClients) {
+    if (path.isEmpty || _scrollController.positions.length != 1) {
       return;
     }
     _scrollMemory[path] = _scrollController.offset;
@@ -245,18 +265,19 @@ class _FilesPageState extends ConsumerState<FilesPage>
       _pendingScrollPath = null;
       return;
     }
-    _pendingScrollPath = null;
     final target = _scrollMemory[path] ?? 0.0;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollController.hasClients) {
+      if (!mounted || _pendingScrollPath != path ||
+          _scrollController.positions.length != 1 ||
+          ref.read(currentPathProvider) != path) {
         return;
       }
-      // 期间又切了目录就放弃这次还原，别把旧目标跳到新页面上。
-      if (ref.read(currentPathProvider) != path) {
-        return;
-      }
+      _pendingScrollPath = null;
       final max = _scrollController.position.maxScrollExtent;
-      _scrollController.jumpTo(target.clamp(0.0, max));
+      final offset = target.clamp(0.0, max);
+      if (_scrollController.offset != offset) {
+        _scrollController.jumpTo(offset);
+      }
     });
   }
 
@@ -310,7 +331,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
   /// 直到填满或没有更多，避免用户只能看到第一页却无法加载。
   void _scheduleFillViewport() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollController.hasClients) {
+      if (!mounted || _returning || _scrollController.positions.length != 1) {
         return;
       }
       if (ref.read(preferencesProvider).paginationType !=
@@ -340,54 +361,134 @@ class _FilesPageState extends ConsumerState<FilesPage>
 
   @override
   void dispose() {
+    if (!_isPreview) {
+      WidgetsBinding.instance.removeObserver(this);
+    }
     _backController.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
-  /// 退到上一级。
-  ///
-  /// 顺序很关键：
-  /// 1. 先把「刚离开的那一页」作为幽灵挂上去（此时它和屏幕上完全一样，看不出来）；
-  /// 2. 等一帧让它完成布局；
-  /// 3. 真的退栈——底下的真实页面立刻变成上一级，被幽灵完整盖住；
-  /// 4. 幽灵作为卡片右滑出场，真实页面同步向左让出视差。
-  ///
-  /// 这样底层从头到尾都是同一个页面实例，不存在重新挂载、重新加载、
-  /// 空白闪跳，也不会有两个悬浮按钮同时出现。
   Future<void> _goBack() async {
-    if (_backController.isAnimating ||
-        _outgoingPath != null ||
-        !_canGoBackFolder) {
+    if (_returning || !_canGoBackFolder) {
+      return;
+    }
+    if (context.disableAnimations) {
+      _popFolder();
+      return;
+    }
+    final source = ref.read(currentPathProvider);
+    final offset = _scrollController.positions.length == 1
+        ? _scrollController.offset
+        : 0.0;
+    // 同一帧挂出场页并退栈，避免先画出两个错位的当前目录。
+    setState(() {
+      _outgoingPath = source;
+      _outgoingScrollOffset = offset;
+    });
+    _popFolder();
+    try {
+      await _backController.animateWith(
+        SpringSimulation(_backSpring, 0, 1, _backSpeed),
+      ).orCancel;
+    } on TickerCanceled {
+      return;
+    }
+    if (mounted) {
+      setState(() => _outgoingPath = null);
+      _backController.value = 0;
+    }
+  }
+
+  bool _beginBackDrag() {
+    if (!_canStartBackDrag) {
+      return false;
+    }
+    if (_selecting) {
+      _dragSelecting = true;
+      _dragHeld = true;
+      _dragProgress = 0;
+      return true;
+    }
+    final stack = ref.read(navigationStackProvider);
+    setState(() {
+      _dragSourcePath = stack.last;
+      _dragParentPath = stack[stack.length - 2];
+      _dragHeld = true;
+      _dragProgress = 0;
+    });
+    return true;
+  }
+
+  void _updateBackDrag(double progress) {
+    if (!_dragHeld) {
+      return;
+    }
+    _dragProgress = progress.clamp(0.0, 1.0);
+    if (!_dragSelecting && !context.disableAnimations) {
+      _backController.value = _dragProgress;
+    }
+  }
+
+  Future<void> _finishBackDrag(bool commit, {double velocity = 0}) async {
+    if (!_dragHeld) {
+      return;
+    }
+    _dragHeld = false;
+    if (_dragSelecting) {
+      _dragSelecting = false;
+      if (commit && _canHandleBack) {
+        _exitSelection();
+      }
+      return;
+    }
+    final target = commit ? 1.0 : 0.0;
+    if (!context.disableAnimations && _backController.value != target) {
+      final speed = commit
+          ? velocity.clamp(0.0, _backSpeed)
+          : velocity.clamp(-_backSpeed, 0.0);
+      try {
+        await _backController.animateWith(
+          SpringSimulation(_backSpring, _backController.value, target, speed),
+        ).orCancel;
+      } on TickerCanceled {
+        return;
+      }
+    }
+    if (!mounted) {
       return;
     }
     final stack = ref.read(navigationStackProvider);
-    final offset = _scrollController.hasClients
-        ? _scrollController.offset
-        : 0.0;
+    if (commit && _canGoBackFolder &&
+        stack.last == _dragSourcePath &&
+        stack[stack.length - 2] == _dragParentPath) {
+      _popFolder();
+    }
     setState(() {
-      _outgoingPath = stack.last;
-      _outgoingScrollOffset = offset;
+      _dragSourcePath = null;
+      _dragParentPath = null;
     });
-    await WidgetsBinding.instance.endOfFrame;
-    if (!mounted) {
-      return;
-    }
-    _popFolder();
-    if (context.disableAnimations) {
-      _backController.value = 1;
-    } else {
-      _backController.value = 0;
-      await _backController.animateWith(
-        SpringSimulation(_backSpring, 0, 1, _backSpeed),
-      );
-    }
-    if (!mounted) {
-      return;
-    }
-    setState(() => _outgoingPath = null);
     _backController.value = 0;
   }
+
+  @override
+  bool handleStartBackGesture(PredictiveBackEvent backEvent) {
+    if (!_beginBackDrag()) {
+      return false;
+    }
+    _updateBackDrag(backEvent.progress);
+    return true;
+  }
+
+  @override
+  void handleUpdateBackGestureProgress(PredictiveBackEvent backEvent) =>
+      _updateBackDrag(backEvent.progress);
+
+  @override
+  void handleCommitBackGesture() => unawaited(_finishBackDrag(true));
+
+  @override
+  void handleCancelBackGesture() => unawaited(_finishBackDrag(false));
 
   void _popFolder() {
     final stack = ref.read(navigationStackProvider);
@@ -395,6 +496,16 @@ class _FilesPageState extends ConsumerState<FilesPage>
     // 离开前先记住当前目录的滚动位置，回来时还原。
     _rememberScroll(current);
     final parent = stack.length > 1 ? stack[stack.length - 2] : null;
+    if (parent != null) {
+      _skipEntrancePath = parent;
+      _requestScrollRestore(parent);
+      if (_returning && _scrollController.positions.length == 1) {
+        final offset = _scrollMemory[parent] ?? 0.0;
+        if (_scrollController.offset != offset) {
+          _scrollController.jumpTo(offset);
+        }
+      }
+    }
     ref.read(navigationStackProvider.notifier).pop();
     if (parent != null) {
       // 后台刷新上一层：状态是常驻的，所以列表不会先空一下再出现，
@@ -402,28 +513,19 @@ class _FilesPageState extends ConsumerState<FilesPage>
       ref
           .read(directoryProvider(parent).notifier)
           .refreshIfStale(maxAge: Duration.zero);
-      // 返回上一级落回用户离开时的位置，而不是顶部。
-      _requestScrollRestore(parent);
     }
   }
 
-  void _toggleSelection(String path) {
+  void _toggleSelection(FsFile file) {
     setState(() {
-      if (!_selected.remove(path)) {
-        _selected.add(path);
-      }
-      if (_selected.isEmpty) {
-        _selecting = false;
+      if (_selected.remove(file.path) == null) {
+        _selected[file.path] = file;
       }
     });
   }
 
   void _exitSelection() {
-    setState(() {
-      _selecting = false;
-      _selected.clear();
-      _removing.clear();
-    });
+    setState(_selected.clear);
   }
 
   void _openDirectory(String path) {
@@ -703,7 +805,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
       return;
     }
     final directory = ref.read(currentPathProvider);
-    final paths = _selected.toList();
+    final paths = _selected.keys.toList();
     final names = {for (final path in paths) _basename(path)}.toList();
     try {
       await client.remove(dir: directory, names: names);
@@ -765,13 +867,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
 
   /// 多选下载：文件进下载队列，目录走打包下载。
   Future<void> _downloadSelected() async {
-    final directory = ref.read(
-      directoryProvider(ref.read(currentPathProvider)),
-    );
-    final targets = [
-      for (final file in directory.files)
-        if (_selected.contains(file.path)) file,
-    ];
+    final targets = _selected.values.toList();
     if (targets.isEmpty) {
       return;
     }
@@ -793,7 +889,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
   /// 多选移动 / 复制：先选目标目录，再一次性提交。
   Future<void> _transferSelected({required bool copy}) async {
     final sourceDir = ref.read(currentPathProvider);
-    final paths = _selected.toList();
+    final paths = _selected.keys.toList();
     if (paths.isEmpty) {
       return;
     }
@@ -853,19 +949,14 @@ class _FilesPageState extends ConsumerState<FilesPage>
 
   /// 多选批量重命名。
   Future<void> _batchRenameSelected() async {
-    final directory = ref.read(
-      directoryProvider(ref.read(currentPathProvider)),
-    );
-    final targets = [
-      for (final file in directory.files)
-        if (_selected.contains(file.path)) file,
-    ];
+    final dir = ref.read(currentPathProvider);
+    final targets = _selected.values.toList();
     if (targets.isEmpty) {
       return;
     }
     final changed = await Navigator.of(context).push<bool>(
       pageRoute<bool>(
-        (_) => BatchRenamePage(srcDir: directory.path, files: targets),
+        (_) => BatchRenamePage(srcDir: dir, files: targets),
         name: 'batch-rename',
       ),
     );
@@ -873,7 +964,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
       return;
     }
     _exitSelection();
-    ref.read(directoryProvider(directory.path).notifier).invalidateSelf();
+    ref.read(directoryProvider(dir).notifier).invalidateSelf();
     banner('已重命名');
   }
 
@@ -1161,12 +1252,9 @@ class _FilesPageState extends ConsumerState<FilesPage>
                     label: '选择',
                     onPressed: () {
                       Navigator.of(sheetContext).pop();
-                      setState(() {
-                        _selecting = true;
-                        _selected
-                          ..clear()
-                          ..add(file.path);
-                      });
+                      if (!_selected.containsKey(file.path)) {
+                        _toggleSelection(file);
+                      }
                     },
                   ),
                   _MenuRow(
@@ -1212,10 +1300,12 @@ class _FilesPageState extends ConsumerState<FilesPage>
     if (!_isPreview) {
       // 用未过滤的 raw 计数：隐藏文件开关只影响可见集合，不该触发「追加」动效。
       if (_revealPath != path) {
+        _selected.clear();
         _revealPath = path;
         _revealStart = -1;
-        _entrancePending = true; // 新目录：等首次铺好内容再补一次入场
-      } else {
+        _entrancePending = _skipEntrancePath != path;
+        _skipEntrancePath = null;
+      } else if (!_returning) {
         final prevLength = _lastFilesLength;
         final appended = prevLength > 0 &&
             raw.files.length > prevLength &&
@@ -1456,26 +1546,52 @@ class _FilesPageState extends ConsumerState<FilesPage>
       return IgnorePointer(child: TickerMode(enabled: false, child: page));
     }
 
-    // 返回键 / 侧滑：
-    //
-    // 目录是页面内的栈，不是路由，系统返回默认会把整个 APP 退掉。
-    // canPop 为 false 时系统返回交回给我们，退一级目录；
-    // 只有已经到根目录（或多选态之外没有可退的层级）才放行给系统。
+    final dragParent = context.disableAnimations ? null : _dragParentPath;
     return PopScope(
-      canPop:
-          !(_tabActive &&
-              (stack.length > 1 || _selecting || _outgoingPath != null)),
+      canPop: !(_tabActive && (stack.length > 1 || _selecting || _returning)),
       onPopInvokedWithResult: (didPop, result) {
-        if (didPop) {
-          return;
+        if (!didPop && _canHandleBack && !_returning) {
+          unawaited(_handleBack());
         }
-        unawaited(_handleBack());
       },
-      child: _BackTransitionStage(
-        animation: _backController,
-        outgoingPath: _outgoingPath,
-        outgoingScrollOffset: _outgoingScrollOffset,
-        child: page,
+      child: RawGestureDetector(
+        behavior: HitTestBehavior.translucent,
+        gestures: {
+          _FolderBackDragRecognizer:
+              GestureRecognizerFactoryWithHandlers<_FolderBackDragRecognizer>(
+            _FolderBackDragRecognizer.new,
+            (recognizer) {
+              recognizer
+                ..canStart = () => _canStartBackDrag
+                ..onStart = (_) => _beginBackDrag()
+                ..onUpdate = (details) {
+                  final width = context.size?.width ?? 0;
+                  if (width > 0) {
+                    _updateBackDrag(_dragProgress + details.delta.dx / width);
+                  }
+                }
+                ..onEnd = (details) {
+                  final width = context.size?.width ?? 0;
+                  final speed = details.primaryVelocity ?? 0;
+                  final commit = speed >= 600 ||
+                      (speed > -600 && _dragProgress >= 0.33);
+                  unawaited(_finishBackDrag(
+                    commit,
+                    velocity: width > 0 ? speed / width : 0,
+                  ));
+                }
+                ..onCancel = () => unawaited(_finishBackDrag(false));
+            },
+          ),
+        },
+        child: _BackTransitionStage(
+          animation: _backController,
+          outgoingPath: _outgoingPath,
+          outgoingScrollOffset: _outgoingScrollOffset,
+          dragParentPath: dragParent,
+          dragParentScrollOffset: _scrollMemory[dragParent] ?? 0,
+          child: page,
+        ),
       ),
     );
   }
@@ -1538,10 +1654,8 @@ class _FilesPageState extends ConsumerState<FilesPage>
 
     // 根目录顶部两条快捷条：书签（用户手动收藏）+ 最近访问（自动记录）。
     // 都只在根目录出现，作为辅助入口，不抢文件列表的视觉重心。
-    final showBookmarks =
-        !_isPreview && directory.path == '/' && bookmarks.isNotEmpty;
-    final showRecent =
-        !_isPreview && directory.path == '/' && recent.isNotEmpty;
+    final showBookmarks = directory.path == '/' && bookmarks.isNotEmpty;
+    final showRecent = directory.path == '/' && recent.isNotEmpty;
     final showShortcuts = showBookmarks || showRecent;
     // 分页模式下的总页数与是否显示底部翻页条。
     final pageSize = preferences.pageSize;
@@ -1806,7 +1920,9 @@ class _FilesPageState extends ConsumerState<FilesPage>
       curve: Curves.easeOutCubic,
       builder: (context, t, child) => Opacity(opacity: t, child: child),
       child: AnimatedSwitcher(
-        duration: context.motionDuration(const Duration(milliseconds: 200)),
+        duration: _outgoingPath != null
+            ? Duration.zero
+            : context.motionDuration(const Duration(milliseconds: 200)),
         switchInCurve: Curves.easeOutCubic,
         switchOutCurve: Curves.easeInCubic,
         child: KeyedSubtree(
@@ -1847,20 +1963,15 @@ class _FilesPageState extends ConsumerState<FilesPage>
       thumbnailUrl: thumbUrl(file.thumb),
       thumbnailHeaders: thumbHeaders(file.thumb),
       cacheKey: thumbCacheKey(file),
-      selected: _selected.contains(file.path),
+      selected: _selected.containsKey(file.path),
       selectionMode: _selecting,
       onTap: () => _selecting
-          ? _toggleSelection(file.path)
+          ? _toggleSelection(file)
           : file.isDir
           ? _openDirectory(file.path)
           : _openFile(file),
-      onLongPress: () {
-        if (_selecting) {
-          _toggleSelection(file.path);
-        } else {
-          _showFileMenu(file);
-        }
-      },
+      onLongPress: () => _toggleSelection(file),
+      onMore: () => _showFileMenu(file),
     );
     // 预览（返回转场的幽灵页）是静态最终帧，不需要逐行的折叠控制器：
     // 省掉一屏 AnimationController/CurvedAnimation 的构建开销（首帧成本）。
@@ -1880,20 +1991,14 @@ class _FilesPageState extends ConsumerState<FilesPage>
       thumbnailUrl: thumbUrl(file.thumb),
       thumbnailHeaders: thumbHeaders(file.thumb),
       cacheKey: thumbCacheKey(file),
-      selected: _selected.contains(file.path),
+      selected: _selected.containsKey(file.path),
       selectionMode: _selecting,
       onTap: () => _selecting
-          ? _toggleSelection(file.path)
+          ? _toggleSelection(file)
           : file.isDir
           ? _openDirectory(file.path)
           : _openFile(file),
-      onLongPress: () {
-        if (_selecting) {
-          _toggleSelection(file.path);
-        } else {
-          _showFileMenu(file);
-        }
-      },
+      onLongPress: () => _toggleSelection(file),
       onMore: () => _showFileMenu(file),
     );
     // 同网格：预览静态帧跳过逐行折叠控制器。
@@ -2405,6 +2510,7 @@ class _GridTile extends StatelessWidget {
     required this.file,
     required this.onTap,
     required this.onLongPress,
+    required this.onMore,
     required this.selected,
     required this.selectionMode,
     this.offlineReady = false,
@@ -2416,6 +2522,7 @@ class _GridTile extends StatelessWidget {
   final FsFile file;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
+  final VoidCallback onMore;
   final bool selected;
   final bool selectionMode;
   final bool offlineReady;
@@ -2444,44 +2551,60 @@ class _GridTile extends StatelessWidget {
                   : SurfaceLevel.card.colorOf(colorScheme),
               shape: AppShape.lg,
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+            child: Stack(
+              fit: StackFit.expand,
               children: [
-                Expanded(
-                  child: Center(
-                    child: FileTypeIcon(
-                      type: file.type,
-                      isDir: file.isDir,
-                      size: 52,
-                      extension: file.extension,
-                      thumbnailUrl: thumbnailUrl,
-                      thumbnailHeaders: thumbnailHeaders,
-                      cacheKey: cacheKey,
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: Center(
+                        child: FileTypeIcon(
+                          type: file.type,
+                          isDir: file.isDir,
+                          size: 52,
+                          extension: file.extension,
+                          thumbnailUrl: thumbnailUrl,
+                          thumbnailHeaders: thumbnailHeaders,
+                          cacheKey: cacheKey,
+                        ),
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 8),
+                    Text(
+                      file.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: AppTextStyle.footnote
+                          .of(context)
+                          .copyWith(color: colorScheme.onSurface),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      file.isDir
+                          ? '文件夹'
+                          : offlineReady
+                          ? formatBytes(file.size) + ' · 离线'
+                          : formatBytes(file.size),
+                      maxLines: 1,
+                      textAlign: TextAlign.center,
+                      style: AppTextStyle.caption2
+                          .of(context)
+                          .copyWith(color: colorScheme.onSurfaceVariant),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  file.name,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: AppTextStyle.footnote
-                      .of(context)
-                      .copyWith(color: colorScheme.onSurface),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  file.isDir
-                      ? '文件夹'
-                      : offlineReady
-                      ? formatBytes(file.size) + ' · 离线'
-                      : formatBytes(file.size),
-                  maxLines: 1,
-                  textAlign: TextAlign.center,
-                  style: AppTextStyle.caption2
-                      .of(context)
-                      .copyWith(color: colorScheme.onSurfaceVariant),
+                Positioned(
+                  top: 0,
+                  right: 0,
+                  child: selectionMode
+                      ? Checkbox(
+                          value: selected,
+                          onChanged: (_) => onTap(),
+                          isCircle: true,
+                        )
+                      : _IconAction(glyph: AppGlyphs.more, onPressed: onMore),
                 ),
               ],
             ),
@@ -3189,48 +3312,92 @@ class _BackTransitionStage extends StatelessWidget {
     required this.animation,
     required this.outgoingPath,
     required this.outgoingScrollOffset,
+    required this.dragParentPath,
+    required this.dragParentScrollOffset,
     required this.child,
   });
 
   final Animation<double> animation;
   final String? outgoingPath;
   final double outgoingScrollOffset;
+  final String? dragParentPath;
+  final double dragParentScrollOffset;
   final Widget child;
+
+  static final _cardSlide = Tween<Offset>(
+    begin: Offset.zero,
+    end: const Offset(1, 0),
+  );
+  static const _idle = AlwaysStoppedAnimation<Offset>(Offset.zero);
 
   @override
   Widget build(BuildContext context) {
     final path = outgoingPath;
-    // 转场期间整页不响应点击：屏幕上看到的已经不是「当前目录」了。
+    final parent = dragParentPath;
     return IgnorePointer(
-      ignoring: path != null,
+      ignoring: path != null || parent != null,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          // 槽位常驻：按需插入会让真实页面换一个位置，Flutter 只能整棵子树
-          // 重新挂载——那正是之前卡顿、闪烁的来源。
+          Positioned.fill(
+            child: parent == null
+                ? const SizedBox.shrink()
+                : _CoveredPage(
+                    animation: animation,
+                    active: true,
+                    child: ExcludeSemantics(
+                      child: FilesPage(
+                        key: ValueKey(parent),
+                        previewPath: parent,
+                        previewScrollOffset: dragParentScrollOffset,
+                      ),
+                    ),
+                  ),
+          ),
+          // 常驻真实页面，拖拽取消时保留当前目录和滚动状态。
           Positioned.fill(
             child: _CoveredPage(
               animation: animation,
               active: path != null,
-              child: child,
+              child: SlideTransition(
+                position: parent == null ? _idle : _cardSlide.animate(animation),
+                child: ColoredBox(
+                  color: SurfaceLevel.page.colorOf(context.colorScheme),
+                  child: child,
+                ),
+              ),
             ),
           ),
           Positioned.fill(
-            child: IgnorePointer(
-              ignoring: path != null,
-              child: path == null
-                  ? const SizedBox.shrink()
-                  : _OutgoingCard(
+            child: path == null
+                ? const SizedBox.shrink()
+                : ExcludeSemantics(
+                    child: _OutgoingCard(
                       animation: animation,
                       path: path,
                       scrollOffset: outgoingScrollOffset,
                     ),
-            ),
+                  ),
           ),
         ],
       ),
     );
   }
+}
+
+class _FolderBackDragRecognizer extends HorizontalDragGestureRecognizer {
+  _FolderBackDragRecognizer() {
+    dragStartBehavior = DragStartBehavior.down;
+    onlyAcceptDragOnThreshold = true;
+  }
+
+  bool Function()? canStart;
+
+  @override
+  bool isPointerAllowed(PointerDownEvent event) =>
+      event.localPosition.dx <= 24 &&
+      (canStart?.call() ?? false) &&
+      super.isPointerAllowed(event);
 }
 
 /// 被卡片盖住的那一层：向左让出 30% 屏宽，并压一层 10% 黑。
