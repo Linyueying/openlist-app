@@ -432,6 +432,8 @@ scripts/release_apk.sh
 - **只出 arm64-v8a 一个分片**，不打 `armeabi-v7a` / `x86_64`。
 - **每次更新版本号 patch 位 +1**：1.0.6 → 1.0.7 → 1.0.8 ……，`+` 后面的
   build 号同步 +1（`1.0.6+7` → `1.0.7+8`），保证能覆盖安装。
+- **打 tag 发版时不升版本**：包版本 = tag 版本（`v1.0.2` 的包就是 `1.0.2+42`），
+  不再差一个 patch。发版前先确认 tag 名和 `pubspec.yaml` 的版本一致。
 - 保留 `--split-per-abi`：它把 ABI 编码进 versionCode（arm64 = `2000 + build`），
   和已发出的包同一套编号；直出单 APK 会让 versionCode 掉回两位数，
   装过 2007 的设备会判成降级装不上。
