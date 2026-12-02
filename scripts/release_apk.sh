@@ -97,6 +97,7 @@ flutter build apk --release --target-platform android-arm64 --split-per-abi
 apk="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
 [[ -f "$apk" ]] || { echo "构建产物不存在：$apk" >&2; exit 1; }
 
+mkdir -p dist
 out="dist/OpenList-$next_name-arm64.apk"
 cp "$apk" "$out"
 ( cd dist && sha256sum "$(basename "$out")" > "$(basename "$out").sha256" )
