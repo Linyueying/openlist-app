@@ -4,8 +4,8 @@ import 'package:prism_ui/prism_ui.dart';
 /// 应用版本号，与 pubspec 的 `version` 保持一致。
 ///
 /// 单独放在这里供日志与设置页引用，避免各处硬编码。
-const appVersion = '1.0.3';
-const appVersionCode = 43;
+const appVersion = '1.0.4';
+const appVersionCode = 44;
 
 /// 全局根导航器 key。
 ///
