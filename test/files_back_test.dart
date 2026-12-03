@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -78,14 +79,29 @@ Future<ProviderContainer> _pumpFilesPage(
   return container;
 }
 
-/// 转场是一条临界阻尼弹簧（约 420ms 落定），ticker 第一帧才开始计时，
-/// 所以要推几帧、每帧 80ms，推到弹簧停稳为止。
+/// 转场弹簧约 270–295ms 落定，ticker 第一帧才开始计时，
+/// 所以推几帧、每帧 80ms，推到弹簧停稳为止。
 Future<void> _finishTransition(WidgetTester tester) async {
   await tester.pump();
-  for (var i = 0; i < 9; i++) {
+  for (var i = 0; i < 6; i++) {
     await tester.pump(const Duration(milliseconds: 80));
   }
   await tester.pump();
+}
+
+/// 向 Flutter 预测性返回平台通道发送事件，端到端覆盖 Android 系统手势链路。
+Future<void> _sendBackGesture(
+  WidgetTester tester,
+  String method, [
+  Map<String, Object?>? arguments,
+]) async {
+  await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+    SystemChannels.backGesture.name,
+    SystemChannels.backGesture.codec.encodeMethodCall(
+      MethodCall(method, arguments),
+    ),
+    (_) {},
+  );
 }
 
 /// 目录加载用的是零延迟定时器，收尾时多推几帧让它落地。
@@ -364,6 +380,95 @@ void main() {
       // 新逻辑没有入场窗口（revealStart<0）时一律不挂，滚动不再重播。
       expect(shouldRevealRow(5, -1, 24), isFalse);
     });
+  });
+
+  group('mapPredictiveBackProgress：预测性返回阻尼曲线', () {
+    test('端点夹紧且最大预览行程封顶在 56% 屏宽', () {
+      expect(mapPredictiveBackProgress(-0.2), 0.0);
+      expect(mapPredictiveBackProgress(0.0), 0.0);
+      expect(mapPredictiveBackProgress(1.0), closeTo(0.56, 1e-6));
+      expect(mapPredictiveBackProgress(1.5), closeTo(0.56, 1e-6));
+    });
+
+    test('单调递增且后段明显减速（上凸阻尼）', () {
+      final p25 = mapPredictiveBackProgress(0.25);
+      final p50 = mapPredictiveBackProgress(0.50);
+      final p75 = mapPredictiveBackProgress(0.75);
+      final p100 = mapPredictiveBackProgress(1.00);
+      expect(p25, greaterThan(0));
+      expect(p50, greaterThan(p25));
+      expect(p75, greaterThan(p50));
+      expect(p100, greaterThan(p75));
+      // 每增 0.25 进度，实际位移增量递减，体现温柔托底阻尼。
+      expect(p50 - p25, lessThan(p25));
+      expect(p75 - p50, lessThan(p50 - p25));
+      expect(p100 - p75, lessThan(p75 - p50));
+    });
+  });
+
+  testWidgets('Android 预测性返回：阻尼跟手、取消回位且不重建，再次提交可退一级', (tester) async {
+    final container = await _pumpFilesPage(tester);
+    await _settle(tester);
+    final liveHeader = find.byType(FloatingHeaderBody).first;
+    final liveElement = tester.element(liveHeader);
+    final start = tester.getTopLeft(liveHeader);
+    final screenWidth =
+        tester.view.physicalSize.width / tester.view.devicePixelRatio;
+
+    await _sendBackGesture(tester, 'startBackGesture', {
+      'touchOffset': [10.0, 350.0],
+      'progress': 0.0,
+      'swipeEdge': 0,
+    });
+    await tester.pump();
+    await _sendBackGesture(tester, 'updateBackGestureProgress', {
+      'touchOffset': [180.0, 350.0],
+      'progress': 1.0,
+      'swipeEdge': 0,
+    });
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 24));
+    }
+
+    expect(container.read(currentPathProvider), '/电影/科幻');
+    expect(find.text('个人网盘'), findsOneWidget);
+    final movedHeader = find.byElementPredicate(
+      (element) => identical(element, liveElement),
+    );
+    final movedDx = tester.getTopLeft(movedHeader).dx - start.dx;
+    // 拉满 progress=1.0 时卡片停在约 56% 屏宽，不再直接飞出屏幕。
+    expect(movedDx, greaterThan(screenWidth * 0.45));
+    expect(movedDx, lessThanOrEqualTo(screenWidth * 0.57));
+
+    await _sendBackGesture(tester, 'cancelBackGesture');
+    await _finishTransition(tester);
+    expect(container.read(currentPathProvider), '/电影/科幻');
+    expect(find.text('个人网盘'), findsNothing);
+    expect(
+      tester.getTopLeft(movedHeader).dx,
+      moreOrLessEquals(start.dx, epsilon: 0.5),
+    );
+
+    await _sendBackGesture(tester, 'startBackGesture', {
+      'touchOffset': [10.0, 350.0],
+      'progress': 0.0,
+      'swipeEdge': 0,
+    });
+    await tester.pump();
+    await _sendBackGesture(tester, 'updateBackGestureProgress', {
+      'touchOffset': [120.0, 350.0],
+      'progress': 0.5,
+      'swipeEdge': 0,
+    });
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 24));
+    }
+    await _sendBackGesture(tester, 'commitBackGesture');
+    await _finishTransition(tester);
+
+    expect(container.read(navigationStackProvider), ['/', '/电影']);
+    expect(find.text('个人网盘'), findsOneWidget);
+    await _settle(tester);
   });
 }
 

@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/physics.dart';
-import 'package:flutter/scheduler.dart' show TickerCanceled;
+import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart' show Ticker, TickerCanceled;
 import 'package:flutter/services.dart' show PredictiveBackEvent;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -38,6 +41,24 @@ import 'share_page.dart';
 /// 头部（标题行 + 按钮）的固定高度，用于让列表内容避开它。
 const double _headerHeight = 64;
 
+/// 预测性返回拖动阶段卡片的最大预览行程（占屏宽比例）。
+///
+/// Android 系统的 `BackEvent.progress` 通常在手指划过不到半屏时就逼近 1.0，
+/// 直接 1:1 映射会让卡片跑得比手指快一倍且拉满即飞出屏幕；叠加缓出阻尼并封顶
+/// 在 56% 屏宽，前段贴手、后段渐柔，松手确认后再由弹簧顺滑送出剩余距离。
+const double _predictiveMaxProgress = 0.56;
+
+/// 把 Android 预测性返回的原始 `progress`（0..1）映射为卡片预览位移比例。
+///
+/// `easeOutQuad` 在 0 处斜率为 2，乘以 0.56 后初段斜率约 1.12，贴近手指
+/// 真实位移；随着拖动加深斜率平滑趋零，有明确的阻尼托底感而不撞墙。
+@visibleForTesting
+double mapPredictiveBackProgress(double rawProgress) {
+  final p = rawProgress.clamp(0.0, 1.0);
+  final curved = 1 - (1 - p) * (1 - p);
+  return _predictiveMaxProgress * curved;
+}
+
 /// 浮动按钮要为一个悬浮 Dock 让出多少高度。
 ///
 /// [BottomInsetScope] 由 HomeShell 用 `NavigationDock.insetOf(context)` 填充，
@@ -62,7 +83,9 @@ double _fabDockLift(BuildContext context) {
 /// 「每滑一下就又触发一次动画」的根源。窗口化后，重挂载的行落在窗口外，直接原样渲染。
 @visibleForTesting
 bool shouldRevealRow(int index, int revealStart, int limit) {
-  return revealStart >= 0 && index >= revealStart && index < revealStart + limit;
+  return revealStart >= 0 &&
+      index >= revealStart &&
+      index < revealStart + limit;
 }
 
 /// 文件浏览页。
@@ -83,7 +106,7 @@ class FilesPage extends ConsumerStatefulWidget {
 }
 
 class _FilesPageState extends ConsumerState<FilesPage>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   late final _scrollController = ScrollController(
     initialScrollOffset: widget.previewScrollOffset,
   );
@@ -104,25 +127,51 @@ class _FilesPageState extends ConsumerState<FilesPage>
   /// 等一段本不该有的延迟才出现，既卡又乱。超出这个范围直接原样渲染。
   static const _entranceLimit = 24;
 
-  /// 返回上一级的弹簧，参数照抄 prism_ui 的卡片路由：
-  /// 临界阻尼、300ms、起步速度 9 倍距离/秒。
-  ///
-  /// 设置里的二级页面返回走的就是这条曲线，目录返回必须用同一套，
-  /// 否则同一台手机上会出现两种「返回」手感。
-  static final _backSpring = SpringDescription.withDurationAndBounce(
-    duration: const Duration(milliseconds: 300),
+  /// 预测性返回拖动期间的跟手弹簧：65ms 临界阻尼，在高刷屏上抹平系统
+  /// `onBackProgressed` 的离散跳变，同时保留实时速度供松手交棒。
+  static final _followSpring = SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 65),
   );
-  static const _backSpeed = 9.0;
+
+  /// 确认返回（卡片滑出屏幕）的弹簧：轻微欠阻尼（bounce 0.08）配合
+  /// [ArrivingSimulation] 在抵达 1.0 时直接截停——切掉临界阻尼最后 200ms
+  /// 肉眼难察的慢爬尾拖，既有饱满惯性又不会锁死点击半秒。
+  static final _commitSpring = SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 280),
+    bounce: 0.08,
+  );
+
+  /// 取消返回（卡片弹回原位）的弹簧：严格临界阻尼，绝不过冲出负值撞穿左缘。
+  static final _cancelSpring = SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 240),
+  );
+
+  /// 与 prism_ui 卡片路由对齐思路的落定容差：默认 velocity=1e-3 会把 280ms
+  /// 弹簧拖长到近 600ms 才停稳，收紧容差后落定干脆利落。
+  static const _backTolerance = Tolerance(distance: 2e-3, velocity: 5e-2);
+  static const _tapBackVelocity = 5.5;
+  static const _maxReleaseVelocity = 9.0;
 
   /// 返回转场进度：0 = 还没动，1 = 卡片已经完全滑出。
-  ///
-  /// 这里不用 `forward()`，而是喂一个 [SpringSimulation]——
-  /// 固定时长的 easeOutCubic 起手软、收尾拖，和路由返回的弹簧不是一回事，
-  /// 同一台手机上并排看就是两种手感。
   late final _backController = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 300),
+    duration: const Duration(milliseconds: 280),
   );
+
+  /// 预测性返回拖动阶段的平滑追赶器：按需创建，预览页与常规浏览零开销。
+  _BackProgressFollower? _dragFollower;
+
+  _BackProgressFollower _ensureDragFollower() =>
+      _dragFollower ??= _BackProgressFollower(
+        vsync: this,
+        spring: _followSpring,
+        frameInterval: () => frameIntervalOf(context),
+        onChanged: (value) {
+          if (_dragHeld && !_dragSelecting && !context.disableAnimations) {
+            _backController.value = value.clamp(0.0, 1.0);
+          }
+        },
+      );
 
   /// 转场期间滑出去的那一页（就是刚刚离开的目录）。
   ///
@@ -203,8 +252,8 @@ class _FilesPageState extends ConsumerState<FilesPage>
   @override
   void initState() {
     super.initState();
-    _scrollController.addListener(_maybeLoadMore);
     if (!_isPreview) {
+      _scrollController.addListener(_maybeLoadMore);
       WidgetsBinding.instance.addObserver(this);
     }
   }
@@ -267,7 +316,8 @@ class _FilesPageState extends ConsumerState<FilesPage>
     }
     final target = _scrollMemory[path] ?? 0.0;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _pendingScrollPath != path ||
+      if (!mounted ||
+          _pendingScrollPath != path ||
           _scrollController.positions.length != 1 ||
           ref.read(currentPathProvider) != path) {
         return;
@@ -361,10 +411,11 @@ class _FilesPageState extends ConsumerState<FilesPage>
 
   @override
   void dispose() {
+    _dragFollower?.dispose();
     if (!_isPreview) {
       WidgetsBinding.instance.removeObserver(this);
+      _backController.dispose();
     }
-    _backController.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -386,17 +437,33 @@ class _FilesPageState extends ConsumerState<FilesPage>
       _outgoingPath = source;
       _outgoingScrollOffset = offset;
     });
-    _popFolder();
+    // 转场期间暂缓网络刷新，防止局域网响应与 JSON 解析砸在动画正中间导致掉帧。
+    final parent = _popFolder(deferRefresh: true);
     try {
-      await _backController.animateWith(
-        SpringSimulation(_backSpring, 0, 1, _backSpeed),
-      ).orCancel;
+      await _backController
+          .animateWith(
+            ArrivingSimulation(
+              SpringSimulation(
+                _commitSpring,
+                0,
+                1,
+                _tapBackVelocity,
+                tolerance: _backTolerance,
+                snapToEnd: true,
+              ),
+              end: 1,
+            ),
+          )
+          .orCancel;
     } on TickerCanceled {
       return;
     }
     if (mounted) {
       setState(() => _outgoingPath = null);
       _backController.value = 0;
+      if (parent != null) {
+        _refreshParent(parent);
+      }
     }
   }
 
@@ -435,6 +502,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
       return;
     }
     _dragHeld = false;
+    _dragFollower?.stop();
     if (_dragSelecting) {
       _dragSelecting = false;
       if (commit && _canHandleBack) {
@@ -444,13 +512,39 @@ class _FilesPageState extends ConsumerState<FilesPage>
     }
     final target = commit ? 1.0 : 0.0;
     if (!context.disableAnimations && _backController.value != target) {
-      final speed = commit
-          ? velocity.clamp(0.0, _backSpeed)
-          : velocity.clamp(-_backSpeed, 0.0);
+      final from = _backController.value;
+      final Simulation simulation;
+      if (commit) {
+        // 系统预测性返回松手或慢拖停顿后速度可能接近 0；按剩余距离给保底推力，
+        // 避免先刹一下车再发粘地爬出屏幕。
+        final speed = math
+            .max(velocity, (1 - from) * 4.0)
+            .clamp(0.0, _maxReleaseVelocity);
+        simulation = ArrivingSimulation(
+          SpringSimulation(
+            _commitSpring,
+            from,
+            1,
+            speed,
+            tolerance: _backTolerance,
+            snapToEnd: true,
+          ),
+          end: 1,
+        );
+      } else {
+        // 取消时保留轻微正向残速（<=1.5），让卡片顺势收住再柔和弹回左缘，不生硬折返。
+        final speed = velocity.clamp(-7.0, 1.5);
+        simulation = SpringSimulation(
+          _cancelSpring,
+          from,
+          0,
+          speed,
+          tolerance: _backTolerance,
+          snapToEnd: true,
+        );
+      }
       try {
-        await _backController.animateWith(
-          SpringSimulation(_backSpring, _backController.value, target, speed),
-        ).orCancel;
+        await _backController.animateWith(simulation).orCancel;
       } on TickerCanceled {
         return;
       }
@@ -459,7 +553,8 @@ class _FilesPageState extends ConsumerState<FilesPage>
       return;
     }
     final stack = ref.read(navigationStackProvider);
-    if (commit && _canGoBackFolder &&
+    if (commit &&
+        _canGoBackFolder &&
         stack.last == _dragSourcePath &&
         stack[stack.length - 2] == _dragParentPath) {
       _popFolder();
@@ -476,21 +571,50 @@ class _FilesPageState extends ConsumerState<FilesPage>
     if (!_beginBackDrag()) {
       return false;
     }
-    _updateBackDrag(backEvent.progress);
+    final mapped = mapPredictiveBackProgress(backEvent.progress);
+    _dragProgress = mapped;
+    if (!_dragSelecting && !context.disableAnimations) {
+      _ensureDragFollower().jumpTo(mapped);
+      _backController.value = mapped;
+    }
     return true;
   }
 
   @override
-  void handleUpdateBackGestureProgress(PredictiveBackEvent backEvent) =>
-      _updateBackDrag(backEvent.progress);
+  void handleUpdateBackGestureProgress(PredictiveBackEvent backEvent) {
+    if (!_dragHeld) {
+      return;
+    }
+    final mapped = mapPredictiveBackProgress(backEvent.progress);
+    _dragProgress = mapped;
+    if (!_dragSelecting && !context.disableAnimations) {
+      _ensureDragFollower().animateTo(mapped);
+    }
+  }
 
   @override
-  void handleCommitBackGesture() => unawaited(_finishBackDrag(true));
+  void handleCommitBackGesture() {
+    final velocity = _dragFollower?.velocity ?? 0;
+    _dragFollower?.stop();
+    unawaited(_finishBackDrag(true, velocity: velocity));
+  }
 
   @override
-  void handleCancelBackGesture() => unawaited(_finishBackDrag(false));
+  void handleCancelBackGesture() {
+    final velocity = _dragFollower?.velocity ?? 0;
+    _dragFollower?.stop();
+    unawaited(_finishBackDrag(false, velocity: velocity));
+  }
 
-  void _popFolder() {
+  void _refreshParent(String parent) {
+    // 后台刷新上一层：状态是常驻的，所以列表不会先空一下再出现，
+    // 只是在原列表上原地更新。
+    ref
+        .read(directoryProvider(parent).notifier)
+        .refreshIfStale(maxAge: Duration.zero);
+  }
+
+  String? _popFolder({bool deferRefresh = false}) {
     final stack = ref.read(navigationStackProvider);
     final current = stack.isNotEmpty ? stack.last : '/';
     // 离开前先记住当前目录的滚动位置，回来时还原。
@@ -507,13 +631,10 @@ class _FilesPageState extends ConsumerState<FilesPage>
       }
     }
     ref.read(navigationStackProvider.notifier).pop();
-    if (parent != null) {
-      // 后台刷新上一层：状态是常驻的，所以列表不会先空一下再出现，
-      // 只是在原列表上原地更新。
-      ref
-          .read(directoryProvider(parent).notifier)
-          .refreshIfStale(maxAge: Duration.zero);
+    if (parent != null && !deferRefresh) {
+      _refreshParent(parent);
     }
+    return parent;
   }
 
   void _toggleSelection(FsFile file) {
@@ -530,9 +651,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
 
   void _openDirectory(String path) {
     _rememberScroll(ref.read(currentPathProvider));
-    ref
-        .read(recentProvider.notifier)
-        .record(path: path, name: '', isDir: true);
+    ref.read(recentProvider.notifier).record(path: path, name: '', isDir: true);
     ref.read(navigationStackProvider.notifier).enter(path);
     // 再次进入老目录时数据可能过期，静默刷新一次（列表不会被清空）
     ref.read(directoryProvider(path).notifier).refreshIfStale();
@@ -559,10 +678,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
     final notifier = ref.read(bookmarksProvider.notifier);
     final wasBookmarked = notifier.isBookmarked(path);
     notifier.toggle(path, name);
-    banner(
-      wasBookmarked ? '已移出书签' : '已加入书签',
-      level: BannerLevel.success,
-    );
+    banner(wasBookmarked ? '已移出书签' : '已加入书签', level: BannerLevel.success);
   }
 
   /// 打开「书签」面板：点一下直接跳到收藏的文件夹。
@@ -641,13 +757,15 @@ class _FilesPageState extends ConsumerState<FilesPage>
   }
 
   Future<void> _openFile(FsFile file) async {
-    ref.read(recentProvider.notifier).record(
-      path: file.path,
-      name: file.name,
-      isDir: false,
-      size: file.size,
-      type: file.type,
-    );
+    ref
+        .read(recentProvider.notifier)
+        .record(
+          path: file.path,
+          name: file.name,
+          isDir: false,
+          size: file.size,
+          type: file.type,
+        );
     await Navigator.of(context).push(
       pageRoute<void>(
         (_) => FileDetailPage(file: file, path: file.path),
@@ -832,9 +950,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
     // 按列表顺序给每行排一个很小的级联延迟：多行同时 SizeTransition 会在同一帧里
     // 把整张列表一起重排，看起来「嗡」地抖一下；错开几十毫秒就变成依次被收走。
     final files = ref.read(directoryProvider(directory)).files;
-    final orderOf = {
-      for (var i = 0; i < files.length; i++) files[i].path: i,
-    };
+    final orderOf = {for (var i = 0; i < files.length; i++) files[i].path: i};
     final ordered = [...paths]
       ..sort((a, b) => (orderOf[a] ?? 0).compareTo(orderOf[b] ?? 0));
     // 级联总时长封顶约 200ms：行多时每步更短，不会拖太久。
@@ -1137,7 +1253,9 @@ class _FilesPageState extends ConsumerState<FilesPage>
       size: file.size,
       type: file.type,
     );
-    await ref.read(transferProvider.notifier).enqueueDownload(file, offline: true);
+    await ref
+        .read(transferProvider.notifier)
+        .enqueueDownload(file, offline: true);
     if (mounted) {
       banner('已加入离线下载');
     }
@@ -1277,7 +1395,9 @@ class _FilesPageState extends ConsumerState<FilesPage>
 
   @override
   Widget build(BuildContext context) {
-    final stack = ref.watch(navigationStackProvider);
+    final stack = _isPreview
+        ? const <String>[]
+        : ref.watch(navigationStackProvider);
     final String path = widget.previewPath ?? ref.watch(currentPathProvider);
     var raw = ref.watch(directoryProvider(path));
     if (_isPreview) {
@@ -1307,7 +1427,8 @@ class _FilesPageState extends ConsumerState<FilesPage>
         _skipEntrancePath = null;
       } else if (!_returning) {
         final prevLength = _lastFilesLength;
-        final appended = prevLength > 0 &&
+        final appended =
+            prevLength > 0 &&
             raw.files.length > prevLength &&
             _lastFirstPath != null &&
             raw.files.first.path == _lastFirstPath &&
@@ -1344,9 +1465,9 @@ class _FilesPageState extends ConsumerState<FilesPage>
           ref.read(directoryProvider(current).notifier).applyPaginationChange();
         },
       );
+      // 目录就绪后把上次离开时的滚动位置还原（侧滑返回不再跳回顶部）。
+      _applyPendingScrollRestore(directory);
     }
-    // 目录就绪后把上次离开时的滚动位置还原（侧滑返回不再跳回顶部）。
-    _applyPendingScrollRestore(directory);
     final colorScheme = context.colorScheme;
     // 幽灵页按自己的路径算层级，不能跟着已经变化的目录栈走，
     // 否则退栈那一刻它的标题会突然变成 APP 名。
@@ -1357,91 +1478,122 @@ class _FilesPageState extends ConsumerState<FilesPage>
 
     final bookmarkedCurrent = ref.watch(
       bookmarksProvider.select(
-        (bookmarks) =>
-            bookmarks.any((entry) => entry.path == directory.path),
+        (bookmarks) => bookmarks.any((entry) => entry.path == directory.path),
       ),
     );
 
+    // 预览页（返回转场的底页或幽灵页）只负责渲染静态外观：
+    // 跳过 AnimatedSize / FadeSwap / RefreshAction / PopupAnchor / _UploadFab /
+    // _SelectionBar 这些带 Ticker 和手势状态的壳，压低起手首帧构建耗时。
     final header = _Header(
       title: canGoBack ? _basename(directory.path) : AppStrings.appName,
       subtitle: canGoBack ? directory.path : null,
       leading: canGoBack
-          ? _CircleButton(glyph: AppGlyphs.arrowBack, onPressed: _handleBack)
+          ? (_isPreview
+                ? const _StaticCircleIcon(glyph: AppGlyphs.arrowBack)
+                : _CircleButton(
+                    glyph: AppGlyphs.arrowBack,
+                    onPressed: _handleBack,
+                  ))
           : null,
       actions: [
-        AnimatedSize(
-          duration: context.motionDuration(const Duration(milliseconds: 180)),
-          curve: Curves.easeOutCubic,
-          alignment: Alignment.centerRight,
-          child: FadeSwap(
-            key: const ValueKey('files-header-actions'),
-            duration: const Duration(milliseconds: 180),
+        if (_isPreview)
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _StaticCircleIcon(
+                glyph: bookmarkedCurrent
+                    ? AppGlyphs.bookmarkFilled
+                    : AppGlyphs.bookmark,
+              ),
+              const SizedBox(width: 8),
+              const _StaticCircleIcon(glyph: AppGlyphs.search),
+              const SizedBox(width: 8),
+              const _StaticCircleIcon(
+                glyph: AppGlyphs.refresh,
+                size: 36,
+                iconSize: 16,
+              ),
+              const SizedBox(width: 8),
+              const _StaticCircleIcon(glyph: AppGlyphs.more),
+            ],
+          )
+        else
+          AnimatedSize(
+            duration: context.motionDuration(const Duration(milliseconds: 180)),
+            curve: Curves.easeOutCubic,
             alignment: Alignment.centerRight,
-            child: _selecting
-                ? Row(
-                    key: const ValueKey('selection-actions'),
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _CircleButton(
-                        glyph: AppGlyphs.close,
-                        onPressed: _exitSelection,
-                      ),
-                    ],
-                  )
-                : Row(
-                    key: const ValueKey('normal-actions'),
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _CircleButton(
-                        glyph: bookmarkedCurrent
-                            ? AppGlyphs.bookmarkFilled
-                            : AppGlyphs.bookmark,
-                        onPressed: _openBookmarks,
-                      ),
-                      const SizedBox(width: 8),
-                      _CircleButton(
-                        glyph: AppGlyphs.search,
-                        onPressed: () => Navigator.of(context).push(
-                          pageRoute<void>(
-                            (_) => const SearchPage(),
-                            name: 'search',
+            child: FadeSwap(
+              key: const ValueKey('files-header-actions'),
+              duration: const Duration(milliseconds: 180),
+              alignment: Alignment.centerRight,
+              child: _selecting
+                  ? Row(
+                      key: const ValueKey('selection-actions'),
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _CircleButton(
+                          glyph: AppGlyphs.close,
+                          onPressed: _exitSelection,
+                        ),
+                      ],
+                    )
+                  : Row(
+                      key: const ValueKey('normal-actions'),
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _CircleButton(
+                          glyph: bookmarkedCurrent
+                              ? AppGlyphs.bookmarkFilled
+                              : AppGlyphs.bookmark,
+                          onPressed: _openBookmarks,
+                        ),
+                        const SizedBox(width: 8),
+                        _CircleButton(
+                          glyph: AppGlyphs.search,
+                          onPressed: () => Navigator.of(context).push(
+                            pageRoute<void>(
+                              (_) => const SearchPage(),
+                              name: 'search',
+                            ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      RefreshAction(
-                        // 错误页上点刷新也应切回加载动画（和「重试」一致，给以反馈）；
-                        // 正常有内容时仍走原来的下拉刷新，不整页闪成 spinner。
-                        onRefresh: () => ref
-                            .read(directoryProvider(directory.path).notifier)
-                            .load(showLoading: directory.error != null),
-                      ),
-                      const SizedBox(width: 8),
-                      _MoreButton(
-                        onOfflineDownload:
-                            (ref
-                                        .watch(
-                                          offlineDownloadToolsProvider(
-                                            directory.path,
-                                          ),
-                                        )
-                                        .value ??
-                                    const [])
-                                .isEmpty
-                            ? null
-                            : _openOfflineDownload,
-                        onOpenShares: () => Navigator.of(context).push(
-                          pageRoute<void>(
-                            (_) => const SharePage(),
-                            name: 'shares',
-                          ),
+                        const SizedBox(width: 8),
+                        RefreshAction(
+                          // 错误页上点刷新也应切回加载动画（和「重试」一致，给以反馈）；
+                          // 正常有内容时仍走原来的下拉刷新，不整页闪成 spinner。
+                          onRefresh: () => ref
+                              .read(directoryProvider(directory.path).notifier)
+                              .load(showLoading: directory.error != null),
                         ),
-                        onCreateFolder: directory.write ? _createFolder : null,
-                      ),
-                    ],
-                  ),
+                        const SizedBox(width: 8),
+                        _MoreButton(
+                          onOfflineDownload:
+                              (ref
+                                          .watch(
+                                            offlineDownloadToolsProvider(
+                                              directory.path,
+                                            ),
+                                          )
+                                          .value ??
+                                      const [])
+                                  .isEmpty
+                              ? null
+                              : _openOfflineDownload,
+                          onOpenShares: () => Navigator.of(context).push(
+                            pageRoute<void>(
+                              (_) => const SharePage(),
+                              name: 'shares',
+                            ),
+                          ),
+                          onCreateFolder: directory.write
+                              ? _createFolder
+                              : null,
+                        ),
+                      ],
+                    ),
+            ),
           ),
-        ),
       ],
     );
 
@@ -1468,75 +1620,78 @@ class _FilesPageState extends ConsumerState<FilesPage>
             Positioned(
               right: 16,
               bottom: 16 + _fabDockLift(context),
+              child: _isPreview
+                  ? const _UploadFabVisual()
+                  : IgnorePointer(
+                      ignoring: _selecting,
+                      child: AnimatedScale(
+                        scale: _selecting ? 0.9 : 1,
+                        duration: context.motionDuration(
+                          const Duration(milliseconds: 180),
+                        ),
+                        curve: Curves.easeOutCubic,
+                        child: AnimatedOpacity(
+                          key: const ValueKey('files-fab-opacity'),
+                          opacity: _selecting ? 0 : 1,
+                          duration: context.motionDuration(
+                            const Duration(milliseconds: 180),
+                          ),
+                          child: _UploadFab(
+                            onUpload: _pickUpload,
+                            onCreateFolder: _createFolder,
+                            // 站点没配置下载工具时不显示离线下载，避免点进去是死路
+                            onOfflineDownload:
+                                (ref
+                                            .watch(
+                                              offlineDownloadToolsProvider(
+                                                directory.path,
+                                              ),
+                                            )
+                                            .value ??
+                                        const [])
+                                    .isEmpty
+                                ? null
+                                : _openOfflineDownload,
+                          ),
+                        ),
+                      ),
+                    ),
+            ),
+          // 多选工具条：常驻但默认隐藏、不拦截点击；进出多选态时上滑淡入 / 下滑淡出。
+          // 同样要让开悬浮 Dock，否则底部的删除/取消按钮会被 Dock 挡住。
+          if (!_isPreview)
+            PositionedDirectional(
+              start: 12,
+              end: 12,
+              bottom: 12 + _fabDockLift(context),
               child: IgnorePointer(
-                ignoring: _selecting,
-                child: AnimatedScale(
-                  scale: _selecting ? 0.9 : 1,
+                ignoring: !_selecting,
+                child: AnimatedSlide(
+                  offset: _selecting ? Offset.zero : const Offset(0, 0.25),
                   duration: context.motionDuration(
                     const Duration(milliseconds: 180),
                   ),
                   curve: Curves.easeOutCubic,
                   child: AnimatedOpacity(
-                    key: const ValueKey('files-fab-opacity'),
-                    opacity: _selecting ? 0 : 1,
+                    key: const ValueKey('files-selection-bar-opacity'),
+                    opacity: _selecting ? 1 : 0,
                     duration: context.motionDuration(
                       const Duration(milliseconds: 180),
                     ),
-                    child: _UploadFab(
-                      onUpload: _pickUpload,
-                      onCreateFolder: _createFolder,
-                      // 站点没配置下载工具时不显示离线下载，避免点进去是死路
-                      onOfflineDownload:
-                          (ref
-                                      .watch(
-                                        offlineDownloadToolsProvider(
-                                          directory.path,
-                                        ),
-                                      )
-                                      .value ??
-                                  const [])
-                              .isEmpty
-                          ? null
-                          : _openOfflineDownload,
+                    curve: Curves.easeOutCubic,
+                    child: _SelectionBar(
+                      count: _selected.length,
+                      onDownload: _downloadSelected,
+                      onMove: () => _transferSelected(copy: false),
+                      onCopy: () => _transferSelected(copy: true),
+                      onRename: _batchRenameSelected,
+                      onDelete: _deleteSelected,
+                      onCancel: _exitSelection,
                     ),
                   ),
                 ),
               ),
             ),
-          // 多选工具条：常驻但默认隐藏、不拦截点击；进出多选态时上滑淡入 / 下滑淡出。
-          // 同样要让开悬浮 Dock，否则底部的删除/取消按钮会被 Dock 挡住。
-          PositionedDirectional(
-            start: 12,
-            end: 12,
-            bottom: 12 + _fabDockLift(context),
-            child: IgnorePointer(
-              ignoring: !_selecting,
-              child: AnimatedSlide(
-                offset: _selecting ? Offset.zero : const Offset(0, 0.25),
-                duration: context.motionDuration(
-                  const Duration(milliseconds: 180),
-                ),
-                curve: Curves.easeOutCubic,
-                child: AnimatedOpacity(
-                  key: const ValueKey('files-selection-bar-opacity'),
-                  opacity: _selecting ? 1 : 0,
-                  duration: context.motionDuration(
-                    const Duration(milliseconds: 180),
-                  ),
-                  curve: Curves.easeOutCubic,
-                  child: _SelectionBar(
-                    count: _selected.length,
-                    onDownload: _downloadSelected,
-                    onMove: () => _transferSelected(copy: false),
-                    onCopy: () => _transferSelected(copy: true),
-                    onRename: _batchRenameSelected,
-                    onDelete: _deleteSelected,
-                    onCancel: _exitSelection,
-                  ),
-                ),
-              ),
-            ),
-          ),
         ],
       ),
     );
@@ -1559,34 +1714,39 @@ class _FilesPageState extends ConsumerState<FilesPage>
         gestures: {
           _FolderBackDragRecognizer:
               GestureRecognizerFactoryWithHandlers<_FolderBackDragRecognizer>(
-            _FolderBackDragRecognizer.new,
-            (recognizer) {
-              recognizer
-                ..canStart = () {
-                  return _canStartBackDrag;
-                }
-                ..onStart = (_) {
-                  _beginBackDrag();
-                }
-                ..onUpdate = (details) {
-                  final width = context.size?.width ?? 0;
-                  if (width > 0) {
-                    _updateBackDrag(_dragProgress + details.delta.dx / width);
-                  }
-                }
-                ..onEnd = (details) {
-                  final width = context.size?.width ?? 0;
-                  final speed = details.primaryVelocity ?? 0;
-                  final commit = speed >= 600 ||
-                      (speed > -600 && _dragProgress >= 0.33);
-                  unawaited(_finishBackDrag(
-                    commit,
-                    velocity: width > 0 ? speed / width : 0,
-                  ));
-                }
-                ..onCancel = () => unawaited(_finishBackDrag(false));
-            },
-          ),
+                _FolderBackDragRecognizer.new,
+                (recognizer) {
+                  recognizer
+                    ..canStart = () {
+                      return _canStartBackDrag;
+                    }
+                    ..onStart = (_) {
+                      _beginBackDrag();
+                    }
+                    ..onUpdate = (details) {
+                      final width = context.size?.width ?? 0;
+                      if (width > 0) {
+                        _updateBackDrag(
+                          _dragProgress + details.delta.dx / width,
+                        );
+                      }
+                    }
+                    ..onEnd = (details) {
+                      final width = context.size?.width ?? 0;
+                      final speed = details.primaryVelocity ?? 0;
+                      final commit =
+                          speed >= 600 ||
+                          (speed > -600 && _dragProgress >= 0.33);
+                      unawaited(
+                        _finishBackDrag(
+                          commit,
+                          velocity: width > 0 ? speed / width : 0,
+                        ),
+                      );
+                    }
+                    ..onCancel = () => unawaited(_finishBackDrag(false));
+                },
+              ),
         },
         child: _BackTransitionStage(
           animation: _backController,
@@ -1671,18 +1831,29 @@ class _FilesPageState extends ConsumerState<FilesPage>
         preferences.paginationType == FilePaginationType.pagination &&
         totalPages > 1;
 
+    Widget wrapSlotSize(Key key, Duration duration, Widget child) {
+      if (_isPreview) {
+        return child;
+      }
+      return AnimatedSize(
+        key: key,
+        duration: context.motionDuration(duration),
+        curve: Curves.easeInOutCubic,
+        alignment: Alignment.topCenter,
+        child: child,
+      );
+    }
+
     if (directory.isEmpty) {
       return ListView(
         controller: _scrollController,
         padding: padding.copyWith(top: padding.top - 0),
         physics: const AlwaysScrollableScrollPhysics(),
         children: [
-          AnimatedSize(
-            key: const ValueKey('files-header-strip'),
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeInOutCubic,
-            alignment: Alignment.topCenter,
-            child: Column(
+          wrapSlotSize(
+            const ValueKey('files-header-strip'),
+            const Duration(milliseconds: 220),
+            Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1711,43 +1882,41 @@ class _FilesPageState extends ConsumerState<FilesPage>
       );
     }
 
+    final headerStrip = wrapSlotSize(
+      const ValueKey('files-header-strip'),
+      const Duration(milliseconds: 220),
+      Padding(
+        padding: EdgeInsets.fromLTRB(16, topInset + _headerHeight, 16, 0),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (showShortcuts)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _rootShortcuts(showBookmarks, showRecent),
+              ),
+            if (bannerHeight > 0)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: banner,
+              ),
+          ],
+        ),
+      ),
+    );
+    final footerSlot = wrapSlotSize(
+      const ValueKey('files-footer-slot'),
+      const Duration(milliseconds: 200),
+      _buildFooter(context, directory, showPager, totalPages),
+    );
+
     if (preferences.viewMode == FileViewMode.grid) {
       return CustomScrollView(
         controller: _scrollController,
         physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
-          SliverToBoxAdapter(
-            child: AnimatedSize(
-              key: const ValueKey('files-header-strip'),
-              duration: const Duration(milliseconds: 220),
-              curve: Curves.easeInOutCubic,
-              alignment: Alignment.topCenter,
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(
-                  16,
-                  topInset + _headerHeight,
-                  16,
-                  0,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (showShortcuts)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: _rootShortcuts(showBookmarks, showRecent),
-                      ),
-                    if (bannerHeight > 0)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: banner,
-                      ),
-                  ],
-                ),
-              ),
-            ),
-          ),
+          SliverToBoxAdapter(child: headerStrip),
           SliverPadding(
             padding: padding.copyWith(top: 0),
             sliver: SliverGrid.builder(
@@ -1770,15 +1939,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
               },
             ),
           ),
-          SliverToBoxAdapter(
-            child: AnimatedSize(
-              key: const ValueKey('files-footer-slot'),
-              duration: const Duration(milliseconds: 200),
-              curve: Curves.easeInOutCubic,
-              alignment: Alignment.topCenter,
-              child: _buildFooter(context, directory, showPager, totalPages),
-            ),
-          ),
+          SliverToBoxAdapter(child: footerSlot),
         ],
       );
     }
@@ -1787,38 +1948,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
       controller: _scrollController,
       physics: const AlwaysScrollableScrollPhysics(),
       slivers: [
-        SliverToBoxAdapter(
-          child: AnimatedSize(
-            key: const ValueKey('files-header-strip'),
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeInOutCubic,
-            alignment: Alignment.topCenter,
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(
-                16,
-                topInset + _headerHeight,
-                16,
-                0,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (showShortcuts)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: _rootShortcuts(showBookmarks, showRecent),
-                    ),
-                  if (bannerHeight > 0)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: banner,
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ),
+        SliverToBoxAdapter(child: headerStrip),
         SliverPadding(
           padding: padding.copyWith(top: 0),
           sliver: SliverList.separated(
@@ -1835,15 +1965,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
             },
           ),
         ),
-        SliverToBoxAdapter(
-          child: AnimatedSize(
-            key: const ValueKey('files-footer-slot'),
-            duration: const Duration(milliseconds: 200),
-            curve: Curves.easeInOutCubic,
-            alignment: Alignment.topCenter,
-            child: _buildFooter(context, directory, showPager, totalPages),
-          ),
-        ),
+        SliverToBoxAdapter(child: footerSlot),
       ],
     );
   }
@@ -1982,10 +2104,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
     if (_isPreview) {
       return tile;
     }
-    return _RemovalBox(
-      removing: _removing.contains(file.path),
-      child: tile,
-    );
+    return _RemovalBox(removing: _removing.contains(file.path), child: tile);
   }
 
   Widget _buildFileRow(FsFile file, Set<String> offlineReady) {
@@ -2009,10 +2128,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
     if (_isPreview) {
       return row;
     }
-    return _RemovalBox(
-      removing: _removing.contains(file.path),
-      child: row,
-    );
+    return _RemovalBox(removing: _removing.contains(file.path), child: row);
   }
 }
 
@@ -2134,6 +2250,38 @@ class _Header extends StatelessWidget {
   }
 }
 
+/// 静态圆形图标底板：预览页直接使用，避免挂 PressRegion 与按压弹簧。
+class _StaticCircleIcon extends StatelessWidget {
+  const _StaticCircleIcon({
+    required this.glyph,
+    this.size = 38,
+    this.iconSize = 18,
+  });
+
+  final Glyph glyph;
+  final double size;
+  final double iconSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = context.colorScheme;
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: ShapeDecoration(
+        color: SurfaceLevel.block.colorOf(colorScheme),
+        shape: AppShape.circle,
+      ),
+      child: GlyphIcon(
+        glyph,
+        size: iconSize,
+        color: colorScheme.onSurfaceVariant,
+      ),
+    );
+  }
+}
+
 /// 圆形玻璃按钮：图标与底色都随按压回弹。
 class _CircleButton extends StatelessWidget {
   const _CircleButton({required this.glyph, required this.onPressed});
@@ -2143,19 +2291,9 @@ class _CircleButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = context.colorScheme;
     return PressRegion(
       onTap: onPressed,
-      child: Container(
-        width: 38,
-        height: 38,
-        alignment: Alignment.center,
-        decoration: ShapeDecoration(
-          color: SurfaceLevel.block.colorOf(colorScheme),
-          shape: AppShape.circle,
-        ),
-        child: GlyphIcon(glyph, size: 18, color: colorScheme.onSurfaceVariant),
-      ),
+      child: _StaticCircleIcon(glyph: glyph),
     );
   }
 }
@@ -2343,88 +2481,88 @@ class _FileRow extends StatelessWidget {
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
         curve: Curves.easeOutCubic,
-      decoration: ShapeDecoration(
-        color: selected
-            ? colorScheme.primary.withValues(alpha: 0.14)
-            : Colors.transparent,
-        shape: AppShape.md,
-      ),
-      // PressRegion 只管点按，长按由外层手势识别接管
-      child: GestureDetector(
-        onLongPress: onLongPress,
-        child: PressRegion(
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            child: Row(
-              children: [
-                _Reveal(
-                  reveal: selectionMode,
-                  alignment: Alignment.centerLeft,
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: Checkbox(
-                      value: selected,
-                      onChanged: (_) => onTap(),
-                      isCircle: true,
+        decoration: ShapeDecoration(
+          color: selected
+              ? colorScheme.primary.withValues(alpha: 0.14)
+              : Colors.transparent,
+          shape: AppShape.md,
+        ),
+        // PressRegion 只管点按，长按由外层手势识别接管
+        child: GestureDetector(
+          onLongPress: onLongPress,
+          child: PressRegion(
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Row(
+                children: [
+                  _Reveal(
+                    reveal: selectionMode,
+                    alignment: Alignment.centerLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: Checkbox(
+                        value: selected,
+                        onChanged: (_) => onTap(),
+                        isCircle: true,
+                      ),
                     ),
                   ),
-                ),
-                FileTypeIcon(
-                  type: file.type,
-                  isDir: file.isDir,
-                  extension: file.extension,
-                  thumbnailUrl: thumbnailUrl,
-                  thumbnailHeaders: thumbnailHeaders,
-                  cacheKey: cacheKey,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        file.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: context.listTitleStyle,
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        _subtitleOf(file),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: context.listCaptionStyle,
-                      ),
-                    ],
+                  FileTypeIcon(
+                    type: file.type,
+                    isDir: file.isDir,
+                    extension: file.extension,
+                    thumbnailUrl: thumbnailUrl,
+                    thumbnailHeaders: thumbnailHeaders,
+                    cacheKey: cacheKey,
                   ),
-                ),
-                if (offlineReady) ...[
-                  const SizedBox(width: 6),
-                  const _OfflineBadge(),
-                ],
-                _Reveal(
-                  reveal: !selectionMode,
-                  alignment: Alignment.centerRight,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (!file.isDir)
-                        _IconAction(
-                          glyph: AppGlyphs.download,
-                          onPressed: onMore,
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          file.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: context.listTitleStyle,
                         ),
-                      _IconAction(glyph: AppGlyphs.more, onPressed: onMore),
-                    ],
+                        const SizedBox(height: 2),
+                        Text(
+                          _subtitleOf(file),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: context.listCaptionStyle,
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                  if (offlineReady) ...[
+                    const SizedBox(width: 6),
+                    const _OfflineBadge(),
+                  ],
+                  _Reveal(
+                    reveal: !selectionMode,
+                    alignment: Alignment.centerRight,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (!file.isDir)
+                          _IconAction(
+                            glyph: AppGlyphs.download,
+                            onPressed: onMore,
+                          ),
+                        _IconAction(glyph: AppGlyphs.more, onPressed: onMore),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
       ),
-    ),
     );
   }
 
@@ -2459,11 +2597,13 @@ class _OfflineBadge extends StatelessWidget {
           const SizedBox(width: 3),
           Text(
             '离线',
-            style: AppTextStyle.caption2.of(context).copyWith(
-              color: colorScheme.primary,
-              fontWeight: FontWeight.w600,
-              fontSize: 10,
-            ),
+            style: AppTextStyle.caption2
+                .of(context)
+                .copyWith(
+                  color: colorScheme.primary,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 10,
+                ),
           ),
         ],
       ),
@@ -2807,7 +2947,6 @@ class _UploadFabState extends State<_UploadFab>
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = context.colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
@@ -2860,49 +2999,61 @@ class _UploadFabState extends State<_UploadFab>
         ),
         PressRegion(
           onTap: _toggle,
-          child: Container(
-            width: 54,
-            height: 54,
-            alignment: Alignment.center,
-            decoration: ShapeDecoration(
-              shape: AppShape.all(19),
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                // 只用品牌蓝自身的两个明度档做渐变。
-                // 不要混入 tertiary：ColorScheme.fromSeed 会把 tertiary
-                // 转到色轮对侧（本项目里是 #8C3D9B，色相 326° 洋红紫），
-                // 与 primary 混合后得到 #745EBE 的紫罗兰，在浅蓝界面里
-                // 就是一块突兀的紫色。
-                colors: [
-                  Color.lerp(colorScheme.primary, Colors.white, 0.16)!,
-                  colorScheme.primary,
-                ],
-              ),
-              shadows: [
-                BoxShadow(
-                  color: colorScheme.primary.withValues(alpha: 0.34),
-                  blurRadius: 18,
-                  offset: const Offset(0, 8),
-                ),
-              ],
-            ),
-            child: RotationTransition(
-              turns: Tween(begin: 0.0, end: 0.125).animate(
-                CurvedAnimation(
-                  parent: _controller,
-                  curve: Curves.easeOutCubic,
-                ),
-              ),
-              child: GlyphIcon(
-                AppGlyphs.upload,
-                size: 24,
-                color: colorScheme.onPrimary,
-              ),
+          child: _UploadFabVisual(
+            turns: Tween(begin: 0.0, end: 0.125).animate(
+              CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
             ),
           ),
         ),
       ],
+    );
+  }
+}
+
+/// 浮动上传按钮的纯视觉外壳：预览页直接渲染静态版本，跳过控制器与展开菜单树。
+class _UploadFabVisual extends StatelessWidget {
+  const _UploadFabVisual({this.turns});
+
+  final Animation<double>? turns;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = context.colorScheme;
+    final icon = GlyphIcon(
+      AppGlyphs.upload,
+      size: 24,
+      color: colorScheme.onPrimary,
+    );
+    return Container(
+      width: 54,
+      height: 54,
+      alignment: Alignment.center,
+      decoration: ShapeDecoration(
+        shape: AppShape.all(19),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          // 只用品牌蓝自身的两个明度档做渐变。
+          // 不要混入 tertiary：ColorScheme.fromSeed 会把 tertiary
+          // 转到色轮对侧（本项目里是 #8C3D9B，色相 326° 洋红紫），
+          // 与 primary 混合后得到 #745EBE 的紫罗兰，在浅蓝界面里
+          // 就是一块突兀的紫色。
+          colors: [
+            Color.lerp(colorScheme.primary, Colors.white, 0.16)!,
+            colorScheme.primary,
+          ],
+        ),
+        shadows: [
+          BoxShadow(
+            color: colorScheme.primary.withValues(alpha: 0.34),
+            blurRadius: 18,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: turns == null
+          ? icon
+          : RotationTransition(turns: turns!, child: icon),
     );
   }
 }
@@ -3006,11 +3157,7 @@ class _SelectionBar extends StatelessWidget {
             label: '复制',
             onPressed: onCopy,
           ),
-          _IconAction(
-            glyph: AppGlyphs.edit,
-            label: '重命名',
-            onPressed: onRename,
-          ),
+          _IconAction(glyph: AppGlyphs.edit, label: '重命名', onPressed: onRename),
           _IconAction(
             glyph: AppGlyphs.trash,
             label: '删除',
@@ -3046,10 +3193,7 @@ class _Reveal extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return TweenAnimationBuilder<double>(
-      tween: Tween<double>(
-        begin: reveal ? 1.0 : 0.0,
-        end: reveal ? 1.0 : 0.0,
-      ),
+      tween: Tween<double>(begin: reveal ? 1.0 : 0.0, end: reveal ? 1.0 : 0.0),
       duration: context.motionDuration(const Duration(milliseconds: 180)),
       curve: Curves.easeOutCubic,
       child: child,
@@ -3295,22 +3439,115 @@ class _MenuRow extends StatelessWidget {
   }
 }
 
+/// 预测性返回拖动阶段的一维弹簧跟随器。
+///
+/// Android 系统 `onBackProgressed` 的回调频率和步进常与高刷屏不同步；
+/// 用 65ms 临界阻尼弹簧按 VSync 持续追赶目标值，既能抹平离散抖动，
+/// 又能保留瞬时速度在松手时交给收尾弹簧。
+class _BackProgressFollower {
+  _BackProgressFollower({
+    required TickerProvider vsync,
+    required SpringDescription spring,
+    required Duration Function() frameInterval,
+    required ValueChanged<double> onChanged,
+  }) : _spring = spring,
+       _frameInterval = frameInterval,
+       _onChanged = onChanged {
+    _ticker = vsync.createTicker(_tick);
+  }
+
+  final SpringDescription _spring;
+  final Duration Function() _frameInterval;
+  final ValueChanged<double> _onChanged;
+  late final Ticker _ticker;
+
+  double _value = 0;
+  double _velocity = 0;
+  SpringSimulation? _simulation;
+  Duration _now = Duration.zero;
+  Duration _start = Duration.zero;
+
+  double get velocity => _velocity;
+
+  void jumpTo(double value) {
+    _ticker.stop();
+    _simulation = null;
+    _value = value;
+    _velocity = 0;
+  }
+
+  void animateTo(double target) {
+    if ((target - _value).abs() < 1e-4 && _velocity.abs() < 1e-3) {
+      _ticker.stop();
+      _simulation = null;
+      _value = target;
+      _velocity = 0;
+      _onChanged(_value);
+      return;
+    }
+    _simulation = SpringSimulation(
+      _spring,
+      _value,
+      target,
+      _velocity,
+      tolerance: const Tolerance(distance: 5e-4, velocity: 1e-2),
+      snapToEnd: true,
+    );
+    if (_ticker.isActive) {
+      _start = _now;
+    } else {
+      _now = Duration.zero;
+      _start = Duration.zero;
+      _ticker.start();
+    }
+  }
+
+  void stop() {
+    _ticker.stop();
+    _simulation = null;
+    _velocity = 0;
+  }
+
+  void dispose() {
+    _ticker.dispose();
+  }
+
+  void _tick(Duration elapsed) {
+    if (elapsed == Duration.zero) {
+      final step = _frameInterval();
+      _start = -(step > Duration.zero
+          ? step
+          : const Duration(milliseconds: 16));
+    }
+    _now = elapsed;
+    final simulation = _simulation;
+    if (simulation == null) {
+      _ticker.stop();
+      return;
+    }
+    final time =
+        (elapsed - _start).inMicroseconds / Duration.microsecondsPerSecond;
+    _value = simulation.x(time);
+    _velocity = simulation.dx(time);
+    if (simulation.isDone(time)) {
+      _velocity = 0;
+      _simulation = null;
+      _ticker.stop();
+    }
+    _onChanged(_value);
+  }
+}
+
 /// 返回上一级的转场舞台。
 ///
-/// 两层角色和常见的「推入下一页」相反：
-/// - 底层是**真实页面**，转场开始前就已经退好栈，显示的是上一级目录；
-/// - 上层是「幽灵页」，也就是刚刚离开的那一页，作为一张卡片向右滑出。
+/// 兼顾两种返回链路，且转场期间保证真实页面不重建：
+/// - 预测性返回 / 边缘拖动：底层挂载静态拍快照的父目录预览，中层真实页面
+///   在拖拽期开启 [SnapshotWidget] 作为卡片随手右移，松手后直接交棒弹簧；
+/// - 返回键 / 头部返回键：底层真实页面已先退栈为上一级，顶层挂载幽灵卡片
+///   拍成纹理右滑出场。
 ///
-/// 动效全部交给 Flutter 自带的动画组件，不再手写逐帧 `Transform`：
-/// - `SlideTransition` 只改渲染层的平移，不重建 widget；
-/// - `FadeTransition` 只改图层透明度；
-/// - 幽灵页套 [SnapshotWidget]（Flutter SDK 里「把移动中的页面拍成纹理」的
-///   官方方案，prism_ui 的卡片路由、Android 的 ZoomPageTransition 都用它），
-///   滑动期间不再逐帧光栅化整页。
-///
-/// 上一版在 `AnimatedBuilder` 里每帧重建带 24px 高斯投影的 `DecoratedBox`
-/// 和 `ClipRSuperellipse`，等于每帧对整屏做一次模糊 + 超椭圆裁剪，
-/// 中低端机上就是掉帧、抽搐——问题不在曲线，在每帧的光栅化开销。
+/// 位移、视差、遮罩与左缘投影全部在自定义 `RenderProxyBox` 的 paint 阶段完成，
+/// 物理像素对齐且动画期间零 widget 重建、零 layout、零整页重绘。
 class _BackTransitionStage extends StatelessWidget {
   const _BackTransitionStage({
     required this.animation,
@@ -3328,12 +3565,6 @@ class _BackTransitionStage extends StatelessWidget {
   final double dragParentScrollOffset;
   final Widget child;
 
-  static final _cardSlide = Tween<Offset>(
-    begin: Offset.zero,
-    end: const Offset(1, 0),
-  );
-  static const _idle = AlwaysStoppedAnimation<Offset>(Offset.zero);
-
   @override
   Widget build(BuildContext context) {
     final path = outgoingPath;
@@ -3346,27 +3577,30 @@ class _BackTransitionStage extends StatelessWidget {
           Positioned.fill(
             child: parent == null
                 ? const SizedBox.shrink()
-                : _CoveredPage(
-                    animation: animation,
-                    active: true,
-                    child: ExcludeSemantics(
-                      child: FilesPage(
-                        key: ValueKey(parent),
-                        previewPath: parent,
-                        previewScrollOffset: dragParentScrollOffset,
+                : RepaintBoundary(
+                    child: _CoveredPage(
+                      animation: animation,
+                      active: true,
+                      child: ExcludeSemantics(
+                        child: _FrozenPreviewPage(
+                          key: ValueKey(parent),
+                          path: parent,
+                          scrollOffset: dragParentScrollOffset,
+                        ),
                       ),
                     ),
                   ),
           ),
-          // 常驻真实页面，拖拽取消时保留当前目录和滚动状态。
+          // 常驻真实页面，父节点链恒定：静止直通，拖拽时自动拍纹理随手右移，
+          // 取消返回后零重建保留当前目录和滚动位置。
           Positioned.fill(
-            child: _CoveredPage(
-              animation: animation,
-              active: path != null,
-              child: SlideTransition(
-                position: parent == null ? _idle : _cardSlide.animate(animation),
-                child: ColoredBox(
-                  color: SurfaceLevel.page.colorOf(context.colorScheme),
+            child: RepaintBoundary(
+              child: _CoveredPage(
+                animation: animation,
+                active: path != null,
+                child: _DraggableLiveCard(
+                  animation: animation,
+                  dragging: parent != null,
                   child: child,
                 ),
               ),
@@ -3375,15 +3609,115 @@ class _BackTransitionStage extends StatelessWidget {
           Positioned.fill(
             child: path == null
                 ? const SizedBox.shrink()
-                : ExcludeSemantics(
-                    child: _OutgoingCard(
-                      animation: animation,
-                      path: path,
-                      scrollOffset: outgoingScrollOffset,
+                : RepaintBoundary(
+                    child: ExcludeSemantics(
+                      child: _OutgoingCard(
+                        animation: animation,
+                        path: path,
+                        scrollOffset: outgoingScrollOffset,
+                      ),
                     ),
                   ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 预测性返回 / 侧滑时的父目录底层预览：挂载即固化为 GPU 纹理，拖动期零重绘。
+class _FrozenPreviewPage extends StatefulWidget {
+  const _FrozenPreviewPage({
+    super.key,
+    required this.path,
+    required this.scrollOffset,
+  });
+
+  final String path;
+  final double scrollOffset;
+
+  @override
+  State<_FrozenPreviewPage> createState() => _FrozenPreviewPageState();
+}
+
+class _FrozenPreviewPageState extends State<_FrozenPreviewPage> {
+  final _snapshot = SnapshotController(allowSnapshotting: true);
+
+  @override
+  void dispose() {
+    _snapshot.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SnapshotWidget(
+      controller: _snapshot,
+      mode: SnapshotMode.permissive,
+      autoresize: false,
+      child: RepaintBoundary(
+        child: ColoredBox(
+          color: SurfaceLevel.page.colorOf(context.colorScheme),
+          child: FilesPage(
+            previewPath: widget.path,
+            previewScrollOffset: widget.scrollOffset,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 常驻前景真实页面的卡片外壳：静止态直通，进入拖拽/预测性返回时开启纹理快照。
+class _DraggableLiveCard extends StatefulWidget {
+  const _DraggableLiveCard({
+    required this.animation,
+    required this.dragging,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final bool dragging;
+  final Widget child;
+
+  @override
+  State<_DraggableLiveCard> createState() => _DraggableLiveCardState();
+}
+
+class _DraggableLiveCardState extends State<_DraggableLiveCard> {
+  late final _snapshot = SnapshotController(allowSnapshotting: widget.dragging);
+
+  @override
+  void didUpdateWidget(covariant _DraggableLiveCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.dragging != widget.dragging) {
+      _snapshot.allowSnapshotting = widget.dragging;
+    }
+  }
+
+  @override
+  void dispose() {
+    _snapshot.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _CardSlideLayer(
+      animation: widget.animation,
+      active: widget.dragging,
+      radius: displayRadiusOf(context),
+      shadow: context.colorScheme.brightness == Brightness.light,
+      child: SnapshotWidget(
+        controller: _snapshot,
+        mode: SnapshotMode.permissive,
+        autoresize: false,
+        child: RepaintBoundary(
+          child: ColoredBox(
+            color: SurfaceLevel.page.colorOf(context.colorScheme),
+            child: widget.child,
+          ),
+        ),
       ),
     );
   }
@@ -3406,58 +3740,439 @@ class _FolderBackDragRecognizer extends HorizontalDragGestureRecognizer {
 
 /// 被卡片盖住的那一层：向左让出 30% 屏宽，并压一层 10% 黑。
 ///
-/// 位移与遮罩都交给 [SlideTransition] / [FadeTransition]：
-/// 它们只改图层属性，不会在动画期间重建 widget 树。
-class _CoveredPage extends StatelessWidget {
+/// 直接在单层 `RenderProxyBox` 里完成物理像素对齐平移和压暗绘制，
+/// 静止态零额外图层，运动态省掉 `Stack` / `FadeTransition` 的 `OpacityLayer`。
+class _CoveredPage extends SingleChildRenderObjectWidget {
   const _CoveredPage({
     required this.animation,
     required this.active,
-    required this.child,
+    super.child,
   });
 
   final Animation<double> animation;
 
-  /// 没有幽灵页时下层必须停在终点：`animation.value == 0` 在「静止」和
+  /// 没有盖层时下层必须停在终点：`animation.value == 0` 在「静止」和
   /// 「刚起步」两种状态下一样，只能靠这个标志区分。
   final bool active;
 
-  final Widget child;
-
-  /// 下层跟着走的距离，占屏宽的比例。
-  static const _parallax = 0.3;
-
-  /// 盖住时压在下层上的黑，随卡片离开线性淡出。
-  static const _dim = Color.from(alpha: 0.1, red: 0, green: 0, blue: 0);
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderCoveredPage(
+    animation: animation,
+    active: active,
+    devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+    textDirection: Directionality.of(context),
+  );
 
   @override
-  Widget build(BuildContext context) {
-    final position = active
-        ? Tween<Offset>(
-            begin: const Offset(-_parallax, 0),
-            end: Offset.zero,
-          ).animate(animation)
-        : const AlwaysStoppedAnimation<Offset>(Offset.zero);
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        SlideTransition(position: position, child: child),
-        if (active)
-          IgnorePointer(
-            child: FadeTransition(
-              opacity: Tween<double>(begin: 1, end: 0).animate(animation),
-              child: const ColoredBox(color: _dim),
-            ),
-          ),
-      ],
+  void updateRenderObject(
+    BuildContext context,
+    _RenderCoveredPage renderObject,
+  ) {
+    renderObject
+      ..animation = animation
+      ..active = active
+      ..devicePixelRatio = MediaQuery.devicePixelRatioOf(context)
+      ..textDirection = Directionality.of(context);
+  }
+}
+
+class _RenderCoveredPage extends RenderProxyBox {
+  _RenderCoveredPage({
+    required Animation<double> animation,
+    required bool active,
+    required double devicePixelRatio,
+    required TextDirection textDirection,
+  }) : _animation = animation,
+       _active = active,
+       _devicePixelRatio = devicePixelRatio,
+       _textDirection = textDirection;
+
+  static const _parallax = 0.3;
+
+  Animation<double> _animation;
+  set animation(Animation<double> value) {
+    if (identical(value, _animation)) {
+      return;
+    }
+    if (attached && _active) {
+      _animation.removeListener(markNeedsPaint);
+      value.addListener(markNeedsPaint);
+    }
+    _animation = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  bool _active;
+  set active(bool value) {
+    if (value == _active) {
+      return;
+    }
+    if (attached) {
+      if (value) {
+        _animation.addListener(markNeedsPaint);
+      } else {
+        _animation.removeListener(markNeedsPaint);
+      }
+    }
+    _active = value;
+    markNeedsPaint();
+  }
+
+  double _devicePixelRatio;
+  set devicePixelRatio(double value) {
+    if (value == _devicePixelRatio) {
+      return;
+    }
+    _devicePixelRatio = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  TextDirection _textDirection;
+  set textDirection(TextDirection value) {
+    if (value == _textDirection) {
+      return;
+    }
+    _textDirection = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  double get _dx {
+    if (!_active) {
+      return 0;
+    }
+    final raw = -_parallax * (1 - _animation.value) * size.width;
+    final snapped =
+        (raw * _devicePixelRatio).roundToDouble() / _devicePixelRatio;
+    return _textDirection == TextDirection.rtl ? -snapped : snapped;
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    if (_active) {
+      _animation.addListener(markNeedsPaint);
+    }
+  }
+
+  @override
+  void detach() {
+    if (_active) {
+      _animation.removeListener(markNeedsPaint);
+    }
+    super.detach();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final child = this.child;
+    if (child == null) {
+      return;
+    }
+    if (!_active) {
+      context.paintChild(child, offset);
+      return;
+    }
+    context.paintChild(child, offset + Offset(_dx, 0));
+    final alpha = 0.1 * (1 - _animation.value).clamp(0.0, 1.0);
+    if (alpha > 0) {
+      context.canvas.drawRect(
+        offset & size,
+        Paint()..color = Color.from(alpha: alpha, red: 0, green: 0, blue: 0),
+      );
+    }
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    if (_active) {
+      transform.multiply(Matrix4.translationValues(_dx, 0, 0));
+    }
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    final child = this.child;
+    if (child == null) {
+      return false;
+    }
+    return result.addWithPaintTransform(
+      transform: _active ? Matrix4.translationValues(_dx, 0, 0) : null,
+      position: position,
+      hitTest: (result, position) => child.hitTest(result, position: position),
+    );
+  }
+}
+
+/// 卡片右滑层：在 paint 阶段做物理像素对齐平移、屏幕圆角裁切和左缘渐变投影。
+class _CardSlideLayer extends SingleChildRenderObjectWidget {
+  const _CardSlideLayer({
+    required this.animation,
+    required this.active,
+    required this.radius,
+    required this.shadow,
+    this.clipCorners = true,
+    super.child,
+  });
+
+  final Animation<double> animation;
+  final bool active;
+  final BorderRadius radius;
+  final bool shadow;
+  final bool clipCorners;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderCardSlideLayer(
+        animation: animation,
+        active: active,
+        radius: radius,
+        shadow: shadow,
+        clipCorners: clipCorners,
+        devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+        textDirection: Directionality.of(context),
+      );
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderCardSlideLayer renderObject,
+  ) {
+    renderObject
+      ..animation = animation
+      ..active = active
+      ..radius = radius
+      ..shadow = shadow
+      ..clipCorners = clipCorners
+      ..devicePixelRatio = MediaQuery.devicePixelRatioOf(context)
+      ..textDirection = Directionality.of(context);
+  }
+}
+
+class _RenderCardSlideLayer extends RenderProxyBox {
+  _RenderCardSlideLayer({
+    required Animation<double> animation,
+    required bool active,
+    required BorderRadius radius,
+    required bool shadow,
+    required bool clipCorners,
+    required double devicePixelRatio,
+    required TextDirection textDirection,
+  }) : _animation = animation,
+       _active = active,
+       _radius = radius,
+       _shadow = shadow,
+       _clipCorners = clipCorners,
+       _devicePixelRatio = devicePixelRatio,
+       _textDirection = textDirection;
+
+  final _clipLayer = LayerHandle<ClipRSuperellipseLayer>();
+
+  Animation<double> _animation;
+  set animation(Animation<double> value) {
+    if (identical(value, _animation)) {
+      return;
+    }
+    if (attached && _active) {
+      _animation.removeListener(markNeedsPaint);
+      value.addListener(markNeedsPaint);
+    }
+    _animation = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  bool _active;
+  set active(bool value) {
+    if (value == _active) {
+      return;
+    }
+    if (attached) {
+      if (value) {
+        _animation.addListener(markNeedsPaint);
+      } else {
+        _animation.removeListener(markNeedsPaint);
+      }
+    }
+    _active = value;
+    markNeedsPaint();
+  }
+
+  BorderRadius _radius;
+  set radius(BorderRadius value) {
+    if (value == _radius) {
+      return;
+    }
+    _radius = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  bool _shadow;
+  set shadow(bool value) {
+    if (value == _shadow) {
+      return;
+    }
+    _shadow = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  bool _clipCorners;
+  set clipCorners(bool value) {
+    if (value == _clipCorners) {
+      return;
+    }
+    _clipCorners = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  double _devicePixelRatio;
+  set devicePixelRatio(double value) {
+    if (value == _devicePixelRatio) {
+      return;
+    }
+    _devicePixelRatio = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  TextDirection _textDirection;
+  set textDirection(TextDirection value) {
+    if (value == _textDirection) {
+      return;
+    }
+    _textDirection = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  double get _dx {
+    if (!_active) {
+      return 0;
+    }
+    final raw = _animation.value * size.width;
+    final snapped =
+        (raw * _devicePixelRatio).roundToDouble() / _devicePixelRatio;
+    return _textDirection == TextDirection.rtl ? -snapped : snapped;
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    if (_active) {
+      _animation.addListener(markNeedsPaint);
+    }
+  }
+
+  @override
+  void detach() {
+    if (_active) {
+      _animation.removeListener(markNeedsPaint);
+    }
+    super.detach();
+  }
+
+  @override
+  void dispose() {
+    _clipLayer.layer = null;
+    super.dispose();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final child = this.child;
+    if (child == null) {
+      return;
+    }
+    if (!_active) {
+      _clipLayer.layer = null;
+      context.paintChild(child, offset);
+      return;
+    }
+    final dx = _dx;
+    final card = (Offset.zero & size).shift(Offset(dx, 0));
+    if (_shadow && dx.abs() > 0) {
+      _paintShadow(context.canvas, card.shift(offset));
+    }
+    void paintCard(PaintingContext context, Offset offset) {
+      context.paintChild(child, offset + Offset(dx, 0));
+    }
+
+    if (!_clipCorners || _radius == BorderRadius.zero) {
+      _clipLayer.layer = null;
+      paintCard(context, offset);
+    } else {
+      _clipLayer.layer = context.pushClipRSuperellipse(
+        needsCompositing,
+        offset,
+        card,
+        _radius.toRSuperellipse(card),
+        paintCard,
+        oldLayer: _clipLayer.layer,
+      );
+    }
+  }
+
+  void _paintShadow(Canvas canvas, Rect card) {
+    final rtl = _textDirection == TextDirection.rtl;
+    final edge = rtl ? card.right : card.left;
+    final end = edge + (rtl ? _cardShadowWidth : -_cardShadowWidth);
+    final top = card.top + (rtl ? _radius.topRight.y : _radius.topLeft.y);
+    final bottom =
+        card.bottom - (rtl ? _radius.bottomRight.y : _radius.bottomLeft.y);
+    if (bottom <= top) {
+      return;
+    }
+    canvas.drawRect(
+      Rect.fromLTRB(math.min(edge, end), top, math.max(edge, end), bottom),
+      Paint()
+        ..shader = ui.Gradient.linear(
+          Offset(edge, 0),
+          Offset(end, 0),
+          _cardShadowColors,
+          _cardShadowStops,
+        ),
+    );
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    if (_active) {
+      transform.multiply(Matrix4.translationValues(_dx, 0, 0));
+    }
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    final child = this.child;
+    if (child == null) {
+      return false;
+    }
+    return result.addWithPaintTransform(
+      transform: _active ? Matrix4.translationValues(_dx, 0, 0) : null,
+      position: position,
+      hitTest: (result, position) => child.hitTest(result, position: position),
     );
   }
 }
 
 /// 滑出去的卡片：整屏右移，圆角取屏幕圆角。
 ///
-/// 圆角在快照之前裁好，滑动时只是把一张纹理平移出去；
-/// 左缘那道投影不是 `BoxShadow`，而是一条 36dp 的线性渐变——
-/// 和 prism_ui 卡片路由一样用预先算好的高斯采样点，避免每帧模糊整屏。
+/// 圆角在快照之前裁好，滑动时只是把一张纹理像素对齐平移出去；
+/// 左缘投影由 [_CardSlideLayer] 用预采样高斯线性渐变单次绘制，避免每帧模糊整屏。
 class _OutgoingCard extends StatefulWidget {
   const _OutgoingCard({
     required this.animation,
@@ -3488,61 +4203,38 @@ class _OutgoingCardState extends State<_OutgoingCard> {
     final radius = displayRadiusOf(context);
     // 深色主题下 4% 黑看不出来，白留一层合成开销
     final shadow = context.colorScheme.brightness == Brightness.light;
-    return SlideTransition(
-      position: Tween<Offset>(
-        begin: Offset.zero,
-        end: const Offset(1, 0),
-      ).animate(widget.animation),
-      child: Stack(
-        // 投影画在卡片左缘之外，需要允许溢出
-        clipBehavior: Clip.none,
-        children: [
-          if (shadow)
-            Positioned(
-              left: -_cardShadowWidth,
-              top: radius.topLeft.y,
-              bottom: radius.bottomLeft.y,
-              width: _cardShadowWidth,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.centerRight,
-                      end: Alignment.centerLeft,
-                      colors: _cardShadowColors,
-                      stops: _cardShadowStops,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          SnapshotWidget(
-            controller: _snapshot,
-            // 遇到平台视图等无法快照的内容时退回正常绘制，不抛异常
-            mode: SnapshotMode.permissive,
-            // 卡片尺寸在转场里固定，关闭自动重拍，避免首帧之后的二次栅格化。
-            autoresize: false,
-            child: RepaintBoundary(
-              child: ClipRSuperellipse(
-                borderRadius: radius,
-                child: ColoredBox(
-                  // 幽灵页必须自带不透明底色。FilesPage 自己是没有背景的
-                  // （靠主壳的 Surface 兜底），少了这一层，滑出去时就是半透明，
-                  // 底下那页连同它的悬浮头一起透上来，再叠上 0.9 alpha 的头部
-                  // 遮罩，看起来就是「控件跟着动、两层重影」。
-                  color: SurfaceLevel.page.colorOf(context.colorScheme),
-                  child: TickerMode(
-                    enabled: false,
-                    child: FilesPage(
-                      previewPath: widget.path,
-                      previewScrollOffset: widget.scrollOffset,
-                    ),
-                  ),
+    return _CardSlideLayer(
+      animation: widget.animation,
+      active: true,
+      radius: radius,
+      shadow: shadow,
+      // 圆角已在快照前裁好，外层不再重复 push ClipRSuperellipseLayer。
+      clipCorners: false,
+      child: SnapshotWidget(
+        controller: _snapshot,
+        // 遇到平台视图等无法快照的内容时退回正常绘制，不抛异常
+        mode: SnapshotMode.permissive,
+        // 卡片尺寸在转场里固定，关闭自动重拍，避免首帧之后的二次栅格化。
+        autoresize: false,
+        child: RepaintBoundary(
+          child: ClipRSuperellipse(
+            borderRadius: radius,
+            child: ColoredBox(
+              // 幽灵页必须自带不透明底色。FilesPage 自己是没有背景的
+              // （靠主壳的 Surface 兜底），少了这一层，滑出去时就是半透明，
+              // 底下那页连同它的悬浮头一起透上来，再叠上 0.9 alpha 的头部
+              // 遮罩，看起来就是「控件跟着动、两层重影」。
+              color: SurfaceLevel.page.colorOf(context.colorScheme),
+              child: TickerMode(
+                enabled: false,
+                child: FilesPage(
+                  previewPath: widget.path,
+                  previewScrollOffset: widget.scrollOffset,
                 ),
               ),
             ),
           ),
-        ],
+        ),
       ),
     );
   }
@@ -3651,11 +4343,13 @@ class _BookmarkChip extends StatelessWidget {
                 entry.name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: AppTextStyle.caption1.of(context).copyWith(
-                  fontSize: 11,
-                  color: colorScheme.onSurface,
-                  fontWeight: FontWeight.w500,
-                ),
+                style: AppTextStyle.caption1
+                    .of(context)
+                    .copyWith(
+                      fontSize: 11,
+                      color: colorScheme.onSurface,
+                      fontWeight: FontWeight.w500,
+                    ),
               ),
             ),
           ],
@@ -3688,11 +4382,13 @@ class _ManageButton extends StatelessWidget {
           children: [
             Text(
               '管理',
-              style: AppTextStyle.caption1.of(context).copyWith(
-                fontSize: 11,
-                color: colorScheme.onSurfaceVariant,
-                fontWeight: FontWeight.w500,
-              ),
+              style: AppTextStyle.caption1
+                  .of(context)
+                  .copyWith(
+                    fontSize: 11,
+                    color: colorScheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w500,
+                  ),
             ),
             const SizedBox(width: 2),
             GlyphIcon(
@@ -3753,9 +4449,7 @@ class _PaginationBar extends StatelessWidget {
               if (total > 0)
                 Text(
                   '共 $total 项',
-                  style: caption.copyWith(
-                    color: colorScheme.onSurfaceVariant,
-                  ),
+                  style: caption.copyWith(color: colorScheme.onSurfaceVariant),
                 ),
             ],
           ),
@@ -3809,9 +4503,9 @@ class _LoadingMoreFooter extends StatelessWidget {
         const SizedBox(width: 8),
         Text(
           label,
-          style: AppTextStyle.caption1.of(context).copyWith(
-            color: colorScheme.onSurfaceVariant,
-          ),
+          style: AppTextStyle.caption1
+              .of(context)
+              .copyWith(color: colorScheme.onSurfaceVariant),
         ),
       ],
     );
@@ -3867,11 +4561,13 @@ class _RecentBanner extends ConsumerWidget {
           const SizedBox(width: 8),
           Text(
             '最近',
-            style: AppTextStyle.caption1.of(context).copyWith(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              color: accent,
-            ),
+            style: AppTextStyle.caption1
+                .of(context)
+                .copyWith(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: accent,
+                ),
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -3922,11 +4618,13 @@ class _RecentBanner extends ConsumerWidget {
                 alignment: Alignment.center,
                 child: Text(
                   '清除',
-                  style: AppTextStyle.caption1.of(context).copyWith(
-                    fontSize: 11,
-                    color: colorScheme.onSurfaceVariant,
-                    fontWeight: FontWeight.w500,
-                  ),
+                  style: AppTextStyle.caption1
+                      .of(context)
+                      .copyWith(
+                        fontSize: 11,
+                        color: colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w500,
+                      ),
                 ),
               ),
             ),
@@ -3984,11 +4682,13 @@ class _RecentChip extends StatelessWidget {
                 entry.name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: AppTextStyle.caption1.of(context).copyWith(
-                  fontSize: 11,
-                  color: colorScheme.onSurface,
-                  fontWeight: FontWeight.w500,
-                ),
+                style: AppTextStyle.caption1
+                    .of(context)
+                    .copyWith(
+                      fontSize: 11,
+                      color: colorScheme.onSurface,
+                      fontWeight: FontWeight.w500,
+                    ),
               ),
             ),
           ],
@@ -4038,15 +4738,17 @@ class _BookmarksSheet extends ConsumerWidget {
                           children: [
                             Text(
                               '书签',
-                              style: AppTextStyle.title3.of(context).copyWith(
-                                color: colorScheme.onSurface,
-                              ),
+                              style: AppTextStyle.title3
+                                  .of(context)
+                                  .copyWith(color: colorScheme.onSurface),
                             ),
                             Text(
                               '收藏的文件夹，点一下直达',
-                              style: AppTextStyle.caption1.of(context).copyWith(
-                                color: colorScheme.onSurfaceVariant,
-                              ),
+                              style: AppTextStyle.caption1
+                                  .of(context)
+                                  .copyWith(
+                                    color: colorScheme.onSurfaceVariant,
+                                  ),
                             ),
                           ],
                         ),
@@ -4069,9 +4771,9 @@ class _BookmarksSheet extends ConsumerWidget {
                     ),
                     child: Text(
                       '还没有书签。进入一个文件夹后，点右上角的书签按钮或长按文件夹即可收藏。',
-                      style: AppTextStyle.body.of(context).copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                      ),
+                      style: AppTextStyle.body
+                          .of(context)
+                          .copyWith(color: colorScheme.onSurfaceVariant),
                     ),
                   ),
                 if (bookmarks.isNotEmpty)
@@ -4121,7 +4823,11 @@ class _QuickRow extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
               child: Row(
                 children: [
-                  GlyphIcon(glyph, size: 18, color: colorScheme.onSurfaceVariant),
+                  GlyphIcon(
+                    glyph,
+                    size: 18,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
@@ -4132,17 +4838,17 @@ class _QuickRow extends StatelessWidget {
                           title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: AppTextStyle.body.of(context).copyWith(
-                            color: colorScheme.onSurface,
-                          ),
+                          style: AppTextStyle.body
+                              .of(context)
+                              .copyWith(color: colorScheme.onSurface),
                         ),
                         Text(
                           subtitle,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: AppTextStyle.caption1.of(context).copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                          ),
+                          style: AppTextStyle.caption1
+                              .of(context)
+                              .copyWith(color: colorScheme.onSurfaceVariant),
                         ),
                       ],
                     ),
