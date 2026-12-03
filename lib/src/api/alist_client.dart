@@ -6,8 +6,18 @@ import 'dart:math' as math;
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
+import 'package:flutter/foundation.dart' show compute;
 
 import '../utils/app_logger.dart';
+
+Object? _decodeResponse(String text) {
+  if (text.isEmpty) return null;
+  try {
+    return jsonDecode(text);
+  } on FormatException {
+    return null;
+  }
+}
 
 /// OpenList 服务端返回的统一响应包装：
 /// `{"code":200,"message":"success","data":{...}}`
@@ -460,17 +470,10 @@ class AlistClient {
       detail: body is Map ? _maskBody(body) : (body == null ? null : '<$body>'),
     );
 
-    // 按文本收回来后自己解 JSON；失败就给可读诊断
-    final decoded = () {
-      if (rawText.isEmpty) {
-        return null;
-      }
-      try {
-        return jsonDecode(rawText);
-      } on FormatException {
-        return null;
-      }
-    }();
+    // 某些驱动不遵守分页，可能一次返回上千项。大响应的 JSON 解码不要阻塞首屏和返回手势。
+    final decoded = path == '/api/fs/list' && rawText.length >= 256 * 1024
+        ? await compute(_decodeResponse, rawText)
+        : _decodeResponse(rawText);
 
     final canReplayBody = body is! Stream<Object?> || bodyFactory != null;
     if (status == 401 && await _tryRefreshToken(path, retried)) {
@@ -1055,8 +1058,13 @@ class AlistClient {
       receiveTimeout: receiveTimeout,
       cancelToken: cancelToken,
     );
-    final map = (data as Map).cast<String, dynamic>();
-    return FsListResult.fromJson(map, parent: path);
+    if (data is! Map) {
+      throw AlistException(
+        '服务器返回的目录列表格式无效',
+        requestUrl: _urlOf('/api/fs/list'),
+      );
+    }
+    return FsListResult.fromJson(data.cast<String, dynamic>(), parent: path);
   }
 
   /// 单个对象详情：`handles.FsGetResp`，含 `raw_url`
@@ -2093,6 +2101,7 @@ class FsListResult {
   const FsListResult({
     required this.content,
     required this.total,
+    this.hasReportedTotal = true,
     required this.readme,
     required this.header,
     required this.write,
@@ -2101,6 +2110,7 @@ class FsListResult {
 
   final List<FsFile> content;
   final int total;
+  final bool hasReportedTotal;
   final String readme;
   final String header;
 
@@ -2122,9 +2132,17 @@ class FsListResult {
               )
               .toList(growable: false)
         : <FsFile>[];
+    final rawTotal = json['total'];
+    final reportedTotal = switch (rawTotal) {
+      num value when value.isFinite => value.toInt(),
+      String value => int.tryParse(value.trim()),
+      _ => null,
+    };
     return FsListResult(
       content: content,
-      total: (json['total'] as num?)?.toInt() ?? content.length,
+      total: reportedTotal ?? content.length,
+      hasReportedTotal: reportedTotal != null &&
+          (reportedTotal > 0 || (reportedTotal == 0 && content.isEmpty)),
       readme: json['readme'] as String? ?? '',
       header: json['header'] as String? ?? '',
       write: json['write'] as bool? ?? false,

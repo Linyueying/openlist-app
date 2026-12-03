@@ -258,6 +258,25 @@ class _FilesPageState extends ConsumerState<FilesPage>
     }
   }
 
+  List<FsFile>? _viewSource;
+  (bool, FileSortField, bool)? _viewSort;
+  List<FsFile> _viewFiles = const [];
+
+  List<FsFile> _visibleFiles(List<FsFile> files, AppPreferences preferences) {
+    final sort = (
+      preferences.showHiddenFiles,
+      preferences.sortField,
+      preferences.sortAscending,
+    );
+    if (!identical(_viewSource, files) || _viewSort != sort) {
+      // 刷新指示器、主题或转场重建不应重新排序已经显示的大目录。
+      _viewFiles = applyView(files, preferences: preferences);
+      _viewSource = files;
+      _viewSort = sort;
+    }
+    return _viewFiles;
+  }
+
   /// 快滚到底部时按需补拉下一页，把「一次性拉全目录」摊成「首屏一页 + 滚动续页」。
   void _maybeLoadMore() {
     if (_isPreview || _returning || _scrollController.positions.length != 1) {
@@ -379,7 +398,8 @@ class _FilesPageState extends ConsumerState<FilesPage>
   /// 「加载更多」模式下，若一页内容不足一屏（比如每页 10 项 + 大屏），
   /// 列表根本滚不动，滚动监听永远不会触发——这里在布局后主动补一页，
   /// 直到填满或没有更多，避免用户只能看到第一页却无法加载。
-  void _scheduleFillViewport() {
+  void _scheduleFillViewport(DirectoryState visible) {
+    if (visible.files.isEmpty) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _returning || _scrollController.positions.length != 1) {
         return;
@@ -393,7 +413,8 @@ class _FilesPageState extends ConsumerState<FilesPage>
       if (!directory.hasMore ||
           directory.isLoading ||
           directory.isRefreshing ||
-          directory.isLoadingMore) {
+          directory.isLoadingMore ||
+          directory.moreFailed) {
         return;
       }
       if (_scrollController.position.maxScrollExtent <= 0) {
@@ -1412,7 +1433,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
       }
     }
     final directory = raw.copyWith(
-      files: applyView(raw.files, preferences: ref.watch(preferencesProvider)),
+      files: _visibleFiles(raw.files, ref.watch(preferencesProvider)),
     );
     // 记录「这一批新增 / 换页」的起点，供入场动效只作用于新内容。
     // 用 build 内的字段对比来派生，而不是 ref.listen：reveal 起点必须
@@ -1453,7 +1474,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
       _lastFirstPath = raw.files.isEmpty ? null : raw.files.first.path;
       _lastTailPath = raw.files.isEmpty ? null : raw.files.last.path;
       // 一页填不满一屏时主动续页（见 _scheduleFillViewport）。
-      _scheduleFillViewport();
+      _scheduleFillViewport(directory);
       // 分页方式 / 每页数量改了：按新设置重载当前目录，设置立即生效。
       ref.listen(
         preferencesProvider.select((p) => (p.paginationType, p.pageSize)),
@@ -1792,7 +1813,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
         // 用户主动重试：清掉错误并立刻回到加载动画，给出可见反馈
         onRetry: () => ref
             .read(directoryProvider(directory.path).notifier)
-            .load(showLoading: true),
+            .load(refresh: false, showLoading: true),
       );
     }
     final preferences = ref.watch(preferencesProvider);
@@ -1825,11 +1846,11 @@ class _FilesPageState extends ConsumerState<FilesPage>
     final pageSize = preferences.pageSize;
     final totalPages = pageSize > 0 && directory.total > 0
         ? (directory.total + pageSize - 1) ~/ pageSize
-        : 1;
+        : null;
     // 只有一页时不显示翻页条：既没用，又会在每个小目录底部占一行。
     final showPager =
         preferences.paginationType == FilePaginationType.pagination &&
-        totalPages > 1;
+        (directory.page > 1 || directory.hasMore);
 
     Widget wrapSlotSize(Key key, Duration duration, Widget child) {
       if (_isPreview) {
@@ -1878,6 +1899,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
               onUpload: _pickUpload,
             ),
           ),
+          _buildFooter(context, directory, showPager, totalPages),
         ],
       );
     }
@@ -1976,7 +1998,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
     BuildContext context,
     DirectoryState directory,
     bool showPager,
-    int totalPages,
+    int? totalPages,
   ) {
     final bottom = 96 + _fabDockLift(context);
     if (directory.isLoadingMore) {
@@ -1999,9 +2021,22 @@ class _FilesPageState extends ConsumerState<FilesPage>
           onPrev: directory.page > 1
               ? () => _changePage(directory.page - 1)
               : null,
-          onNext: directory.page < totalPages
+          onNext: directory.hasMore
               ? () => _changePage(directory.page + 1)
               : null,
+        ),
+      );
+    }
+    if (directory.hasMore && !directory.isRefreshing && !_isPreview) {
+      return Padding(
+        padding: EdgeInsets.fromLTRB(16, 6, 16, bottom),
+        child: Center(
+          child: FilledButton(
+            onPressed: () => ref
+                .read(directoryProvider(directory.path).notifier)
+                .loadMore(manual: true),
+            child: Text(directory.moreFailed ? '续页失败，重试' : '加载更多'),
+          ),
         ),
       );
     }
@@ -4417,7 +4452,7 @@ class _PaginationBar extends StatelessWidget {
   });
 
   final int page;
-  final int totalPages;
+  final int? totalPages;
   final int total;
   final VoidCallback? onPrev;
   final VoidCallback? onNext;
@@ -4445,7 +4480,10 @@ class _PaginationBar extends StatelessWidget {
                     color: colorScheme.onSurfaceVariant,
                   ),
                 ),
-              Text('第 $page / $totalPages 页', style: caption),
+              Text(
+                totalPages == null ? '第 $page 页' : '第 $page / $totalPages 页',
+                style: caption,
+              ),
               if (total > 0)
                 Text(
                   '共 $total 项',

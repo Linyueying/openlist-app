@@ -25,6 +25,7 @@ class DirectoryState {
     this.loadedAt,
     this.total = 0,
     this.isLoadingMore = false,
+    this.moreFailed = false,
     this.hasMore = false,
     this.page = 1,
   });
@@ -66,6 +67,9 @@ class DirectoryState {
   /// 是否正在后台补齐剩余分页（首屏已出、后面还在拉）。
   final bool isLoadingMore;
 
+  /// 续页失败后只接受主动重试，避免空视口每帧重发同一页。
+  final bool moreFailed;
+
   /// 服务端还有没拉完的页（`files.length < total`）。滚动到底时据此续页。
   final bool hasMore;
 
@@ -103,6 +107,7 @@ class DirectoryState {
     DateTime? loadedAt,
     int? total,
     bool? isLoadingMore,
+    bool? moreFailed,
     bool? hasMore,
     int? page,
   }) => DirectoryState(
@@ -120,6 +125,7 @@ class DirectoryState {
     loadedAt: loadedAt ?? this.loadedAt,
     total: total ?? this.total,
     isLoadingMore: isLoadingMore ?? this.isLoadingMore,
+    moreFailed: moreFailed ?? this.moreFailed,
     hasMore: hasMore ?? this.hasMore,
     page: page ?? this.page,
   );
@@ -131,7 +137,7 @@ List<FsFile> applyView(
   required AppPreferences preferences,
 }) {
   final filtered = preferences.showHiddenFiles
-      ? files
+      ? [...files]
       : files.where((file) => !file.name.startsWith('.')).toList();
 
   int compare(FsFile a, FsFile b) {
@@ -187,7 +193,7 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
   /// OpenList 的 `/api/fs/list` 是「先把整个目录枚举出来，再按 page/per_page 切片」，
   /// 所以在远端云盘 / WebDAV 上枚举一个几千项的目录可能要几十秒。默认 30s 会把
   /// 「正常但慢」的列目录误判成断线（用户看到的「超时」），这里单独放宽。
-  static const Duration _listTimeout = Duration(seconds: 90);
+  static const Duration _listTimeout = Duration(minutes: 2);
 
   /// 已通过校验的目录密码。
   ///
@@ -229,11 +235,17 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
   /// 列表本身不会被清空，所以不会闪。
   void refreshIfStale({Duration maxAge = const Duration(seconds: 30)}) {
     final loadedAt = state.loadedAt;
-    if (loadedAt == null || state.files.isEmpty) {
+    if (loadedAt == null ||
+        state.files.isEmpty ||
+        state.isRefreshing ||
+        state.isLoading ||
+        state.isLoadingMore ||
+        state.moreFailed) {
       return;
     }
     if (DateTime.now().difference(loadedAt) > maxAge) {
-      unawaited(load());
+      // 静默回访优先使用服务端缓存，不强制重扫远端整目录。
+      unawaited(load(refresh: false, retainLoaded: true));
     }
   }
 
@@ -261,6 +273,7 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
     bool refresh = true,
     bool retriedAuth = false,
     bool showLoading = false,
+    bool retainLoaded = false,
   }) async {
     final client = ref.read(alistClientProvider);
     if (client == null) {
@@ -282,6 +295,8 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
       isLoading: showLoading || (state.files.isEmpty && state.error == null),
       isRefreshing: showLoading ? false : state.files.isNotEmpty,
       clearError: showLoading,
+      isLoadingMore: false,
+      moreFailed: false,
       needsPassword: showLoading ? false : state.needsPassword,
       unauthorized: false,
     );
@@ -291,10 +306,12 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
     // 老实现为了本地全量排序，把 2000 项拆成 10 次请求顺序打完，等于把同一份
     // 枚举重复 10 遍，首屏等很久、某一页还容易撞上 30s 收包超时。改成：首屏只
     // 拉第 1 页立刻出内容，其余页交给滚动到底时的 `loadMore()` 按需补。
-    _loadedPage = 0;
     // 刷新（下拉 / 删除改名后 invalidate）时保留「已经滚出来的那几页」，
     // 避免列表从几千项瞬间缩回一页、滚动位置乱跳；冷加载则只拉第 1 页。
-    final keepCount = refresh ? state.files.length : 0;
+    final previousPage = _loadedPage;
+    final keepPages = (refresh || retainLoaded) && state.files.isNotEmpty
+        ? previousPage
+        : 1;
     final prefs = ref.read(preferencesProvider);
     final pageSize = prefs.pageSize;
     final pagination = prefs.paginationType;
@@ -311,8 +328,13 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
       if (serial != _requestSerial) {
         return;
       }
-      final total = first.total;
-      final files = [...first.content];
+      final total = first.hasReportedTotal ? first.total : 0;
+      final seen = <String>{};
+      final files = [
+        for (final file in first.content)
+          if (seen.add(file.path)) file,
+      ];
+      var hasMore = _hasNext(first, files.length, pageSize);
       _loadedPage = requestedPage;
       appLogger.debug(
         '目录',
@@ -322,7 +344,6 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
       // 「全部」模式：先把第一页铺出来，再逐页补齐，并把每页进度推给界面，
       // 这样大目录能边拉边看，而不是等整份枚举完才出第一屏。
       if (pagination == FilePaginationType.all) {
-        final totalPages = total > 0 ? (total + pageSize - 1) ~/ pageSize : 1;
         state = DirectoryState(
           path: path,
           files: [...files],
@@ -332,53 +353,35 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
           provider: first.provider,
           loadedAt: DateTime.now(),
           total: total,
-          // 下拉刷新时保留刷新指示器，直到全部页补完再收起，避免中途“闪一下”。
           isRefreshing: state.isRefreshing,
           page: requestedPage,
-          // total 未知（0）的站点按「本页是否满员」判断还有没有下一页。
-          isLoadingMore: total > 0
-              ? requestedPage < totalPages && files.length < total
-              : files.length >= pageSize,
-          hasMore: false,
+          isLoadingMore: hasMore,
+          hasMore: hasMore,
         );
         ref.read(directorySnapshotsProvider.notifier).record(state);
-        var page = requestedPage;
-        while (serial == _requestSerial && (total <= 0 || page < totalPages)) {
-          page += 1;
+        var moreFailed = false;
+        while (serial == _requestSerial && hasMore) {
+          final page = _loadedPage + 1;
           try {
-            final more = await _listWithRetry(
-              client,
-              refresh: false,
-              page: page,
-            );
-            if (serial != _requestSerial) {
-              return;
-            }
-            if (more.content.isEmpty) {
-              break;
-            }
-            files.addAll(more.content);
+            final more = await _listWithRetry(client, refresh: false, page: page);
+            if (serial != _requestSerial) return;
+            final added = _appendNew(files, seen, more.content);
             _loadedPage = page;
-            final moreRemain = total > 0
-                ? page < totalPages && files.length < total
-                : more.content.length >= pageSize;
+            hasMore = added > 0 &&
+                _hasNext(more, files.length, pageSize, fallbackTotal: state.total);
             state = state.copyWith(
               files: [...files],
-              total: total,
+              total: more.hasReportedTotal && more.total > 0
+                  ? more.total
+                  : state.total,
               page: page,
-              isLoadingMore: moreRemain,
+              isLoadingMore: hasMore,
+              hasMore: hasMore,
             );
-            if (!moreRemain) {
-              break;
-            }
-          } on AlistException catch (error) {
-            if (serial != _requestSerial) {
-              return;
-            }
-            appLogger.warn(
-              '目录',
-              '全部模式第 $page 页失败，保留已加载内容：${error.message}',
-            );
+          } on Object catch (error) {
+            if (serial != _requestSerial) return;
+            appLogger.warn('目录', '全部模式第 $page 页失败，保留已加载内容：$error');
+            moreFailed = true;
             break;
           }
         }
@@ -386,9 +389,8 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
           isLoading: false,
           isRefreshing: false,
           isLoadingMore: false,
-          page: _loadedPage,
-          total: total,
-          hasMore: false,
+          moreFailed: moreFailed,
+          hasMore: hasMore,
         );
         ref.read(directorySnapshotsProvider.notifier).record(state);
         return;
@@ -399,6 +401,8 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
         final totalPages = total > 0 ? (total + pageSize - 1) ~/ pageSize : 1;
         var displayPage = requestedPage;
         var pageFiles = files;
+        var pageResult = first;
+        var hitEmptyPage = false;
         // 页码越界（删除后 total 变小、或状态过期）时夹到最后一页并重拉，
         // 否则会停在空列表、翻页条也不显示，用户退不回上一页。
         if (total > 0 && requestedPage > totalPages) {
@@ -413,10 +417,12 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
             return;
           }
           pageFiles = [...clamped.content];
+          pageResult = clamped;
         }
         // 服务端没给 total（0）时无从算总页数，翻过头会拿到空页；退一页兜底，
         // 避免停在空列表、连翻页条都不显示的死角。
         if (pageFiles.isEmpty && displayPage > 1) {
+          hitEmptyPage = true;
           displayPage -= 1;
           _currentPage = displayPage;
           final prev = await _listWithRetry(
@@ -428,7 +434,9 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
             return;
           }
           pageFiles = [...prev.content];
+          pageResult = prev;
         }
+        _loadedPage = displayPage;
         final next = DirectoryState(
           path: path,
           files: pageFiles,
@@ -440,7 +448,12 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
           total: total,
           page: displayPage,
           isLoadingMore: false,
-          hasMore: displayPage < totalPages,
+          hasMore: !hitEmptyPage &&
+              (total > 0
+                  ? displayPage < totalPages &&
+                      pageResult.content.isNotEmpty &&
+                      pageResult.content.length < total
+                  : _hasNext(pageResult, pageFiles.length, pageSize)),
         );
         state = next;
         ref.read(directorySnapshotsProvider.notifier).record(next);
@@ -451,39 +464,24 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
       // 刷新时把之前已经滚出来的页数补齐，但绝不超过旧列表长度。
       // total 已知时以它为准判断是否到底；只有 total 未知才用「本页是否满员」，
       // 否则服务端若把单页条数压得比设置小，会被误判成「已经到底」。
-      var loadedAll = total > 0
-          ? files.length >= total
-          : files.length < pageSize;
-      final targetPages = keepCount <= pageSize
-          ? 1
-          : (keepCount + pageSize - 1) ~/ pageSize;
-      while (!loadedAll && _loadedPage < targetPages) {
+      var moreFailed = false;
+      var reportedTotal = total;
+      while (hasMore && _loadedPage < keepPages) {
         final page = _loadedPage + 1;
         try {
-          final more = await _listWithRetry(
-            client,
-            refresh: false,
-            page: page,
-          );
-          if (serial != _requestSerial) {
-            return;
-          }
-          if (more.content.isEmpty) {
-            loadedAll = true;
-            break;
-          }
-          files.addAll(more.content);
+          final more = await _listWithRetry(client, refresh: false, page: page);
+          if (serial != _requestSerial) return;
+          final added = _appendNew(files, seen, more.content);
           _loadedPage = page;
-          if (total > 0
-              ? files.length >= total
-              : more.content.length < pageSize) {
-            loadedAll = true;
+          if (more.hasReportedTotal && more.total > 0) {
+            reportedTotal = more.total;
           }
-        } on AlistException catch (error) {
-          if (serial != _requestSerial) {
-            return;
-          }
-          appLogger.warn('目录', '刷新续页失败，保留已加载内容：${error.message}');
+          hasMore = added > 0 &&
+              _hasNext(more, files.length, pageSize, fallbackTotal: reportedTotal);
+        } on Object catch (error) {
+          if (serial != _requestSerial) return;
+          appLogger.warn('目录', '刷新续页失败，保留已加载内容：$error');
+          moreFailed = true;
           break;
         }
       }
@@ -496,10 +494,10 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
         header: first.header,
         provider: first.provider,
         loadedAt: DateTime.now(),
-        total: total,
+        total: reportedTotal,
         page: _loadedPage,
-        isLoadingMore: false,
-        hasMore: !loadedAll,
+        moreFailed: moreFailed,
+        hasMore: hasMore,
       );
       state = next;
       ref.read(directorySnapshotsProvider.notifier).record(next);
@@ -522,6 +520,16 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
           error.message.contains('password') ||
           error.message.contains('密码');
       appLogger.error('目录', '加载 $path 失败：${error.message}');
+      if (!needsPassword && state.files.isNotEmpty && _isTransient(error)) {
+        _loadedPage = previousPage;
+        _currentPage = state.page;
+        state = state.copyWith(
+          isLoading: false,
+          isRefreshing: false,
+          clearError: true,
+        );
+        return;
+      }
       state = state.copyWith(
         isLoading: false,
         isRefreshing: false,
@@ -547,6 +555,33 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
     }
   }
 
+  static bool _isTransient(AlistException error) {
+    final status = error.statusCode;
+    return status == -1 || status == 408 || (status != null && status >= 500);
+  }
+
+  static bool _hasNext(
+    FsListResult result,
+    int loaded,
+    int pageSize, {
+    int fallbackTotal = 0,
+  }) {
+    if (result.content.isEmpty) return false;
+    final total = result.hasReportedTotal ? result.total : fallbackTotal;
+    // 未提供总数时，一整页可能还有后续；超额返回的驱动通常忽略了分页。
+    return total > 0 ? loaded < total : result.content.length == pageSize;
+  }
+
+  static int _appendNew(
+    List<FsFile> files,
+    Set<String> seen,
+    List<FsFile> incoming,
+  ) {
+    final before = files.length;
+    files.addAll(incoming.where((file) => seen.add(file.path)));
+    return files.length - before;
+  }
+
   /// 拉一页目录，对「连响应都没拿到 / 网关抖动」这类瞬时错误自动重试一次。
   ///
   /// 大目录枚举偶尔会跨过一个网络抖动，重试一次比直接甩给用户「超时」体验好；
@@ -568,11 +603,7 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
           receiveTimeout: _listTimeout,
         );
       } on AlistException catch (error) {
-        final transient =
-            error.statusCode == -1 ||
-            error.statusCode == 408 ||
-            (error.statusCode != null && error.statusCode! >= 500);
-        if (!transient || attempt >= 2) {
+        if (!_isTransient(error) || attempt >= 2) {
           rethrow;
         }
         appLogger.warn('目录', '加载 $path 第 $page 页失败，重试一次：${error.message}');
@@ -583,11 +614,11 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
 
   /// 滚动到底时补拉下一页。
   ///
-  /// 失败不打断已显示内容，只收起底部「加载中」，用户可继续浏览或下拉刷新。
-  Future<void> loadMore() async {
-    // 只有「加载更多」模式才走滚动续页；其它模式由翻页条或全量拉取驱动。
-    if (ref.read(preferencesProvider).paginationType !=
-        FilePaginationType.loadMore) {
+  /// 失败后保留已经显示的文件，等待用户在底部显式重试。
+  Future<void> loadMore({bool manual = false}) async {
+    final mode = ref.read(preferencesProvider).paginationType;
+    if (mode == FilePaginationType.pagination ||
+        (!manual && (mode != FilePaginationType.loadMore || state.moreFailed))) {
       return;
     }
     if (!state.hasMore ||
@@ -602,7 +633,7 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
     }
     final serial = _requestSerial;
     final nextPage = _loadedPage + 1;
-    state = state.copyWith(isLoadingMore: true);
+    state = state.copyWith(isLoadingMore: true, moreFailed: false);
     try {
       final result = await _listWithRetry(
         client,
@@ -613,16 +644,18 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
         return;
       }
       _loadedPage = nextPage;
-      final merged = [...state.files, ...result.content];
-      final loadedAll = result.content.isEmpty ||
-          (result.total > 0
-              ? merged.length >= result.total
-              : result.content.length < _pageSize);
+      final merged = [...state.files];
+      final seen = state.files.map((file) => file.path).toSet();
+      final added = _appendNew(merged, seen, result.content);
+      final total = result.hasReportedTotal && result.total > 0
+          ? result.total
+          : state.total;
       state = state.copyWith(
         files: merged,
-        total: result.total > 0 ? result.total : state.total,
+        total: total,
         isLoadingMore: false,
-        hasMore: !loadedAll,
+        hasMore: added > 0 &&
+            _hasNext(result, merged.length, _pageSize, fallbackTotal: total),
         page: nextPage,
       );
       ref.read(directorySnapshotsProvider.notifier).record(state);
@@ -635,13 +668,13 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
         return;
       }
       appLogger.warn('目录', '加载下一页失败：${error.message}');
-      state = state.copyWith(isLoadingMore: false);
+      state = state.copyWith(isLoadingMore: false, moreFailed: true);
     } on Object catch (error) {
       if (serial != _requestSerial) {
         return;
       }
       appLogger.warn('目录', '加载下一页失败（未预期）：$error');
-      state = state.copyWith(isLoadingMore: false);
+      state = state.copyWith(isLoadingMore: false, moreFailed: true);
     }
   }
 
