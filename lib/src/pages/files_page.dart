@@ -277,33 +277,58 @@ class _FilesPageState extends ConsumerState<FilesPage>
     return _viewFiles;
   }
 
-  /// 快滚到底部时按需补拉下一页，把「一次性拉全目录」摊成「首屏一页 + 滚动续页」。
+  static const _loadAheadExtent = 600.0;
+  static const _emptyPagePrefetchLimit = 3;
+  var _emptyPagePrefetchCount = 0;
+
   void _maybeLoadMore() {
     if (_isPreview || _returning || _scrollController.positions.length != 1) {
       return;
     }
-    // 入场窗口内一旦用户开始滚动，就提前关闭窗口：晚一步才被懒构建出来的行
-    // 不再补播淡入，避免「滚动首构建行迟到淡入」。
-    if (_revealStart >= 0 &&
-        _scrollController.hasClients &&
-        _scrollController.offset > 8) {
+    final position = _scrollController.position;
+    // Sliver 懒建的行不应在已经开始滚动后才补播入场。
+    if (_revealStart >= 0 && position.hasPixels && position.pixels > 8) {
       _revealStart = -1;
       ++_revealToken;
     }
-    // 只有「加载更多」模式才在滚动到底时续页；分页/全部模式由各自途径驱动。
-    if (ref.read(preferencesProvider).paginationType !=
-        FilePaginationType.loadMore) {
-      return;
+    if (position.hasContentDimensions) {
+      _queueLoadMore(position, scrolling: true);
     }
-    final position = _scrollController.position;
-    if (position.pixels < position.maxScrollExtent - 600) {
+  }
+
+  /// ScrollController 只报告偏移，短列表或视口重新布局时不一定有滚动事件。
+  /// 使用正在布局的列表的 metrics，而不是过渡期间可能同时附着两棵子树的 controller。
+  void _queueLoadMore(ScrollMetrics? metrics, {bool scrolling = false}) {
+    if (_isPreview || !_tabActive || _returning ||
+        ref.read(preferencesProvider).paginationType != FilePaginationType.loadMore) {
       return;
     }
     final path = ref.read(currentPathProvider);
-    final directory = ref.read(directoryProvider(path));
-    if (directory.hasMore && !directory.isLoadingMore) {
-      unawaited(ref.read(directoryProvider(path).notifier).loadMore());
+    final source = ref.read(directoryProvider(path));
+    if (!source.hasMore || source.isLoading || source.isRefreshing ||
+        source.isLoadingMore || source.moreFailed) {
+      return;
     }
+    final visibleCount = _visibleFiles(source.files, ref.read(preferencesProvider)).length;
+    final empty = visibleCount == 0;
+    if (empty && _emptyPagePrefetchCount >= _emptyPagePrefetchLimit) return;
+    if (!empty) {
+      if (metrics == null || metrics.viewportDimension <= 0) return;
+      // 页脚及安全区也占滚动高度，不用 maxScrollExtent == 0 判断是否填满。
+      final limit = scrolling ? _loadAheadExtent : 180 + _fabDockLift(context);
+      if (metrics.extentAfter > limit) return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_tabActive || _returning ||
+          ref.read(currentPathProvider) != path ||
+          !identical(ref.read(directoryProvider(path)), source)) {
+        return;
+      }
+      final notifier = ref.read(directoryProvider(path).notifier);
+      if (empty) _emptyPagePrefetchCount++;
+      unawaited(notifier.loadMore());
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   /// 记住某目录当前的滚动偏移（离开该目录前调用）。
@@ -393,34 +418,6 @@ class _FilesPageState extends ConsumerState<FilesPage>
       return;
     }
     _scrollController.jumpTo(0);
-  }
-
-  /// 「加载更多」模式下，若一页内容不足一屏（比如每页 10 项 + 大屏），
-  /// 列表根本滚不动，滚动监听永远不会触发——这里在布局后主动补一页，
-  /// 直到填满或没有更多，避免用户只能看到第一页却无法加载。
-  void _scheduleFillViewport(DirectoryState visible) {
-    if (visible.files.isEmpty) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _returning || _scrollController.positions.length != 1) {
-        return;
-      }
-      if (ref.read(preferencesProvider).paginationType !=
-          FilePaginationType.loadMore) {
-        return;
-      }
-      final path = ref.read(currentPathProvider);
-      final directory = ref.read(directoryProvider(path));
-      if (!directory.hasMore ||
-          directory.isLoading ||
-          directory.isRefreshing ||
-          directory.isLoadingMore ||
-          directory.moreFailed) {
-        return;
-      }
-      if (_scrollController.position.maxScrollExtent <= 0) {
-        unawaited(ref.read(directoryProvider(path).notifier).loadMore());
-      }
-    });
   }
 
   @override
@@ -1442,6 +1439,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
       // 用未过滤的 raw 计数：隐藏文件开关只影响可见集合，不该触发「追加」动效。
       if (_revealPath != path) {
         _selected.clear();
+        _emptyPagePrefetchCount = 0;
         _revealPath = path;
         _revealStart = -1;
         _entrancePending = _skipEntrancePath != path;
@@ -1473,8 +1471,11 @@ class _FilesPageState extends ConsumerState<FilesPage>
       _lastPage = raw.page;
       _lastFirstPath = raw.files.isEmpty ? null : raw.files.first.path;
       _lastTailPath = raw.files.isEmpty ? null : raw.files.last.path;
-      // 一页填不满一屏时主动续页（见 _scheduleFillViewport）。
-      _scheduleFillViewport(directory);
+      if (directory.files.isEmpty && directory.hasMore) {
+        _queueLoadMore(null);
+      } else if (directory.files.isNotEmpty) {
+        _emptyPagePrefetchCount = 0;
+      }
       // 分页方式 / 每页数量改了：按新设置重载当前目录，设置立即生效。
       ref.listen(
         preferencesProvider.select((p) => (p.paginationType, p.pageSize)),
@@ -1482,6 +1483,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
           if (previous == next) {
             return;
           }
+          _emptyPagePrefetchCount = 0;
           final current = ref.read(currentPathProvider);
           ref.read(directoryProvider(current).notifier).applyPaginationChange();
         },
@@ -1792,8 +1794,17 @@ class _FilesPageState extends ConsumerState<FilesPage>
         .where((entry) => entry.isReady)
         .map((entry) => entry.path)
         .toSet();
-    if (directory.isLoading) {
-      return const Center(child: ActivityIndicator.page());
+    if (directory.isLoading && directory.files.isEmpty) {
+      return const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ActivityIndicator.page(),
+            SizedBox(height: 12),
+            Text('正在读取目录首批文件…'),
+          ],
+        ),
+      );
     }
     if (directory.needsPassword) {
       // 加密目录：不是错误，只是少输一次密码。
@@ -1865,7 +1876,8 @@ class _FilesPageState extends ConsumerState<FilesPage>
       );
     }
 
-    if (directory.isEmpty) {
+    // 当前页被隐藏过滤光但仍有后页时，用真正的列表和页脚，不报「文件夹为空」。
+    if (directory.isEmpty && !directory.hasMore) {
       return ListView(
         controller: _scrollController,
         padding: padding.copyWith(top: padding.top - 0),
@@ -2060,7 +2072,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
     if (directory.error != null) {
       return 'error';
     }
-    if (directory.isEmpty) {
+    if (directory.isEmpty && !directory.hasMore) {
       return 'empty';
     }
     return 'list';
@@ -2088,7 +2100,16 @@ class _FilesPageState extends ConsumerState<FilesPage>
         switchOutCurve: Curves.easeInCubic,
         child: KeyedSubtree(
           key: ValueKey('files-body-${_bodyPhaseKey(directory)}'),
-          child: _buildBody(context, directory),
+          child: NotificationListener<ScrollMetricsNotification>(
+            onNotification: (notification) {
+              if (notification.depth == 0 &&
+                  ref.read(currentPathProvider) == directory.path) {
+                _queueLoadMore(notification.metrics);
+              }
+              return false;
+            },
+            child: _buildBody(context, directory),
+          ),
         ),
       ),
     );

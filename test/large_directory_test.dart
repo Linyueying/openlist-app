@@ -54,6 +54,31 @@ void main() {
     expect(adapter.pages, List.generate(67, (i) => i + 1));
   });
 
+  test('切回加载更多时保留已显示文件，直到新首批返回', () async {
+    final adapter = _DirectoryAdapter();
+    final container = _container(adapter, mode: FilePaginationType.pagination);
+    await _waitFor(container, (state) => !state.isLoading);
+    final notifier = container.read(_directory.notifier);
+    await notifier.goToPage(2);
+    expect(container.read(_directory).files.first.name, 'file-30.txt');
+
+    final resume = Completer<void>();
+    adapter.pageOne = resume;
+    container.read(preferencesProvider.notifier)
+        .setPaginationType(FilePaginationType.loadMore);
+    notifier.refreshIfStale();
+    final waiting = container.read(_directory);
+    expect(waiting.isLoading, isFalse);
+    expect(waiting.isRefreshing, isTrue);
+    expect(waiting.files.first.name, 'file-30.txt');
+
+    resume.complete();
+    final first = await _waitFor(container, (state) => !state.isRefreshing);
+    expect(first.files.first.name, 'file-0.txt');
+    expect(first.hasMore, isTrue);
+    expect(adapter.pages, [1, 2, 1]);
+  });
+
   test('全部模式先交付首屏；服务端重复返回同一页时停止', () async {
     final pageTwo = Completer<void>();
     final adapter = _DirectoryAdapter()
@@ -157,6 +182,7 @@ class _DirectoryAdapter implements HttpClientAdapter {
   int? failPage;
   bool repeatFirst = false;
   Completer<void>? pageTwo;
+  Completer<void>? pageOne;
 
   @override
   Future<ResponseBody> fetch(
@@ -175,6 +201,7 @@ class _DirectoryAdapter implements HttpClientAdapter {
         504,
       );
     }
+    if (page == 1) await pageOne?.future;
     if (page == 2) await pageTwo?.future;
     final start = repeatFirst ? 0 : (page - 1) * pageSize;
     final stop = math.min(start + pageSize, 2000);

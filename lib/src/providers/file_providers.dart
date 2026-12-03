@@ -183,6 +183,8 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
   /// 「分页」模式下当前所在页；切页时由 [goToPage] 改写。
   int _currentPage = 1;
 
+  (FilePaginationType, int)? _loadedPagination;
+
   /// 单页条数：跟随设置页的「默认每页数量」，不再写死。
   ///
   /// 用 getter 读偏好，切换设置后不必重建 notifier 就能立即生效。
@@ -234,6 +236,14 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
   /// 只在已有数据时才刷新：`load()` 对非空列表只会把状态标成 isRefreshing，
   /// 列表本身不会被清空，所以不会闪。
   void refreshIfStale({Duration maxAge = const Duration(seconds: 30)}) {
+    final prefs = ref.read(preferencesProvider);
+    final loadedPagination = _loadedPagination;
+    if (loadedPagination != null &&
+        loadedPagination != (prefs.paginationType, prefs.pageSize)) {
+      // 其他目录的保活状态没收到当前页的设置监听，回访时不能沿用旧游标。
+      applyPaginationChange();
+      return;
+    }
     final loadedAt = state.loadedAt;
     if (loadedAt == null ||
         state.files.isEmpty ||
@@ -328,13 +338,16 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
       if (serial != _requestSerial) {
         return;
       }
+      _loadedPagination = (pagination, pageSize);
       final total = first.hasReportedTotal ? first.total : 0;
       final seen = <String>{};
       final files = [
         for (final file in first.content)
           if (seen.add(file.path)) file,
       ];
-      var hasMore = _hasNext(first, files.length, pageSize);
+      var hasMore = _hasNext(first, files.length, pageSize) ||
+          (pagination == FilePaginationType.loadMore &&
+              requestedPage == 1 && files.isEmpty && total > 0);
       _loadedPage = requestedPage;
       appLogger.debug(
         '目录',
@@ -691,8 +704,7 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
   /// 分页方式 / 每页数量变化后调用：回到第 1 页重新加载，让新设置立即生效。
   void applyPaginationChange() {
     _currentPage = 1;
-    _loadedPage = 0;
-    unawaited(load(refresh: false, showLoading: true));
+    unawaited(load(refresh: false, showLoading: state.files.isEmpty));
   }
 
   /// 处理 401：token 失效不该变成一个「让用户点重试」的错误。

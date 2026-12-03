@@ -112,6 +112,45 @@ Future<void> _settle(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('加载更多首批被隐藏过滤时自动请求后续可见文件', (tester) async {
+    const path = '/电影/科幻';
+    final adapter = _FakeDirectoryAdapter(
+      folders: {
+        path: [
+          for (var i = 0; i < 30; i++) '.hidden-$i',
+          'visible-movie.mkv',
+        ],
+      },
+      fileNames: const {'visible-movie.mkv'},
+      paginatedPaths: const {path},
+    );
+    final container = await _pumpFilesPage(tester, adapter: adapter);
+    await _settle(tester);
+    await _settle(tester);
+    await _settle(tester);
+    expect(adapter.pages[path], [1, 2]);
+    expect(container.read(directoryProvider(path)).files, hasLength(31));
+    expect(find.text('visible-movie.mkv'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('加载更多首批不足一屏时，布局后续页不依赖用户滑动', (tester) async {
+    const path = '/电影/科幻';
+    final adapter = _FakeDirectoryAdapter(
+      folders: const {path: ['visible-a.mkv', 'visible-b.mkv']},
+      fileNames: const {'visible-a.mkv', 'visible-b.mkv'},
+      paginatedPaths: const {path},
+      pageLimit: 1,
+    );
+    await _pumpFilesPage(tester, adapter: adapter);
+    await _settle(tester);
+    await _settle(tester);
+    await _settle(tester);
+    expect(adapter.pages[path], [1, 2]);
+    expect(find.text('visible-b.mkv'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('返回键先退上一级目录，而不是退出 APP', (tester) async {
     final container = await _pumpFilesPage(tester);
     expect(container.read(navigationStackProvider), ['/', '/电影', '/电影/科幻']);
@@ -479,10 +518,15 @@ class _FakeDirectoryAdapter implements HttpClientAdapter {
       '/电影': ['个人网盘', '中国移动', '阿里云盘', '夸克网盘'],
     },
     this.fileNames = const {},
+    this.paginatedPaths = const {},
+    this.pageLimit,
   });
 
   final Map<String, List<String>> folders;
   final Set<String> fileNames;
+  final Set<String> paginatedPaths;
+  final int? pageLimit;
+  final pages = <String, List<int>>{};
 
   /// `/api/fs/list` 被调用了几次——用来确认转场没有重新拉数据。
   var listCalls = 0;
@@ -497,7 +541,14 @@ class _FakeDirectoryAdapter implements HttpClientAdapter {
       listCalls++;
       final data = options.data;
       final path = data is Map ? '${data['path'] ?? '/'}' : '/';
-      final names = folders[path] ?? const <String>[];
+      final allNames = folders[path] ?? const <String>[];
+      var names = allNames;
+      if (data is Map && paginatedPaths.contains(path)) {
+        final page = (data['page'] as int?) ?? 1;
+        final limit = pageLimit ?? (data['per_page'] as int?) ?? 30;
+        (pages[path] ??= []).add(page);
+        names = allNames.skip((page - 1) * limit).take(limit).toList();
+      }
       return ResponseBody.fromString(
         jsonEncode({
           'code': 200,
@@ -514,7 +565,7 @@ class _FakeDirectoryAdapter implements HttpClientAdapter {
                   'thumb': '',
                 },
             ],
-            'total': names.length,
+            'total': allNames.length,
             'write': true,
             'provider': 'local',
           },
