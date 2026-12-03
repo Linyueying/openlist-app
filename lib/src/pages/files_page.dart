@@ -1795,16 +1795,7 @@ class _FilesPageState extends ConsumerState<FilesPage>
         .map((entry) => entry.path)
         .toSet();
     if (directory.isLoading && directory.files.isEmpty) {
-      return const Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ActivityIndicator.page(),
-            SizedBox(height: 12),
-            Text('正在读取目录首批文件…'),
-          ],
-        ),
-      );
+      return const Center(child: ActivityIndicator.page());
     }
     if (directory.needsPassword) {
       // 加密目录：不是错误，只是少输一次密码。

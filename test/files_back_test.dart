@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -112,6 +113,36 @@ Future<void> _settle(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('目录首批超时后可重试，等待时只保留原加载动画', (tester) async {
+    const path = '/电影/科幻';
+    final pending = Completer<void>();
+    final adapter = _FakeDirectoryAdapter(
+      folders: const {path: ['visible.mkv']},
+      fileNames: const {'visible.mkv'},
+      paginatedPaths: const {path},
+      blockedPath: path,
+      blockedResponse: pending.future,
+    );
+    final container = await _pumpFilesPage(tester, adapter: adapter);
+    await _settle(tester);
+    expect(adapter.pages[path], [1]);
+    expect(find.byType(ActivityIndicator), findsOneWidget);
+    expect(find.text('正在读取目录首批文件…'), findsNothing);
+
+    await tester.pump(const Duration(minutes: 2));
+    await _settle(tester);
+    expect(find.text('读取目录超时，请重试'), findsOneWidget);
+    expect(adapter.cancelled, isTrue);
+    expect(adapter.pages[path], [1]);
+
+    pending.complete();
+    await tester.tap(find.text('重试'));
+    await _settle(tester);
+    expect(adapter.pages[path], [1, 1]);
+    expect(container.read(directoryProvider(path)).error, isNull);
+    expect(find.text('visible.mkv'), findsOneWidget);
+  });
+
   testWidgets('加载更多首批被隐藏过滤时自动请求后续可见文件', (tester) async {
     const path = '/电影/科幻';
     final adapter = _FakeDirectoryAdapter(
@@ -520,12 +551,17 @@ class _FakeDirectoryAdapter implements HttpClientAdapter {
     this.fileNames = const {},
     this.paginatedPaths = const {},
     this.pageLimit,
+    this.blockedPath,
+    this.blockedResponse,
   });
 
   final Map<String, List<String>> folders;
   final Set<String> fileNames;
   final Set<String> paginatedPaths;
   final int? pageLimit;
+  final String? blockedPath;
+  final Future<void>? blockedResponse;
+  bool cancelled = false;
   final pages = <String, List<int>>{};
 
   /// `/api/fs/list` 被调用了几次——用来确认转场没有重新拉数据。
@@ -548,6 +584,14 @@ class _FakeDirectoryAdapter implements HttpClientAdapter {
         final limit = pageLimit ?? (data['per_page'] as int?) ?? 30;
         (pages[path] ??= []).add(page);
         names = allNames.skip((page - 1) * limit).take(limit).toList();
+      }
+      if (path == blockedPath && blockedResponse != null) {
+        if (cancelFuture != null) {
+          unawaited(cancelFuture.then((_) {
+            cancelled = true;
+          }));
+        }
+        await blockedResponse;
       }
       return ResponseBody.fromString(
         jsonEncode({

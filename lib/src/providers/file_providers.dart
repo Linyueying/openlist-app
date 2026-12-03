@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../api/alist_client.dart';
@@ -473,6 +474,26 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
         return;
       }
 
+      // 恢复旧页不能拦住首屏；旧列表已有可见文件时则不缩短它，避免滚动跳回。
+      if (hasMore && _loadedPage < keepPages) {
+        final old = state;
+        final hasVisibleFiles = prefs.showHiddenFiles ||
+            old.files.any((file) => !file.name.startsWith('.'));
+        state = DirectoryState(
+          path: path,
+          files: hasVisibleFiles ? old.files : [...files],
+          write: first.write,
+          readme: first.readme,
+          header: first.header,
+          provider: first.provider,
+          loadedAt: DateTime.now(),
+          total: total,
+          page: hasVisibleFiles ? old.page : requestedPage,
+          isRefreshing: true,
+          hasMore: hasMore,
+        );
+      }
+
       // 「加载更多」模式（默认）：首屏只出第 1 页，滚动到底再由 loadMore 续页；
       // 刷新时把之前已经滚出来的页数补齐，但绝不超过旧列表长度。
       // total 已知时以它为准判断是否到底；只有 total 未知才用「本页是否满员」，
@@ -604,25 +625,42 @@ class DirectoryNotifier extends Notifier<DirectoryState> {
     required bool refresh,
     required int page,
     int? perPage,
-  }) async {
-    for (var attempt = 1; ; attempt++) {
-      try {
-        return await client.list(
-          path: path,
-          refresh: refresh,
-          page: page,
-          perPage: perPage ?? _pageSize,
-          password: _password,
-          receiveTimeout: _listTimeout,
-        );
-      } on AlistException catch (error) {
-        if (!_isTransient(error) || attempt >= 2) {
-          rethrow;
+  }) {
+    final cancelToken = CancelToken();
+    final pageSize = perPage ?? _pageSize;
+    final password = _password;
+
+    Future<FsListResult> request() async {
+      for (var attempt = 1; ; attempt++) {
+        try {
+          return await client.list(
+            path: path,
+            refresh: refresh,
+            page: page,
+            perPage: pageSize,
+            password: password,
+            receiveTimeout: _listTimeout,
+            cancelToken: cancelToken,
+          );
+        } on AlistException catch (error) {
+          if (cancelToken.isCancelled || !_isTransient(error) || attempt >= 2) {
+            rethrow;
+          }
+          appLogger.warn('目录', '加载 $path 第 $page 页失败，重试一次：${error.message}');
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+          if (cancelToken.isCancelled) rethrow;
         }
-        appLogger.warn('目录', '加载 $path 第 $page 页失败，重试一次：${error.message}');
-        await Future<void>.delayed(const Duration(milliseconds: 600));
       }
     }
+
+    // 收包超时只限制两段数据之间的间隔；慢响应和自动重试共用一次总时限。
+    return request().timeout(
+      _listTimeout,
+      onTimeout: () {
+        cancelToken.cancel('directory page deadline');
+        throw AlistException('读取目录超时，请重试', statusCode: 408);
+      },
+    );
   }
 
   /// 滚动到底时补拉下一页。

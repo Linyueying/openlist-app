@@ -120,6 +120,34 @@ void main() {
     expect(adapter.pages, [1, 2, 2, 2]);
   });
 
+  test('旧页全被隐藏时，刷新不等恢复后的第二页才显示新首批', () async {
+    final adapter = _DirectoryAdapter()..hidden = true;
+    final container = _container(adapter);
+    await _waitFor(container, (state) => !state.isLoading);
+    final notifier = container.read(_directory.notifier);
+    await notifier.loadMore();
+
+    final resume = Completer<void>();
+    adapter
+      ..hidden = false
+      ..pageTwo = resume;
+    final refreshed = notifier.load();
+    try {
+      final first = await _waitFor(
+        container,
+        (state) => state.files.isNotEmpty &&
+            state.files.first.name == 'file-0.txt',
+      );
+      expect(first.files, hasLength(30));
+      expect(first.isLoading, isFalse);
+      expect(first.isRefreshing, isTrue);
+    } finally {
+      resume.complete();
+      await refreshed;
+    }
+    expect(container.read(_directory).files, hasLength(60));
+  });
+
   test('已有两页时重新打开，非强制刷新；网关超时仍保留后续游标', () async {
     final adapter = _DirectoryAdapter();
     final container = _container(adapter);
@@ -181,6 +209,7 @@ class _DirectoryAdapter implements HttpClientAdapter {
   final refreshFlags = <bool>[];
   int? failPage;
   bool repeatFirst = false;
+  bool hidden = false;
   Completer<void>? pageTwo;
   Completer<void>? pageOne;
 
@@ -210,7 +239,8 @@ class _DirectoryAdapter implements HttpClientAdapter {
         'code': 200,
         'data': {
           'content': [
-            for (var i = start; i < stop; i++) {'name': 'file-$i.txt'},
+            for (var i = start; i < stop; i++)
+              {'name': '${hidden ? '.' : ''}file-$i.txt'},
           ],
         },
       }),
